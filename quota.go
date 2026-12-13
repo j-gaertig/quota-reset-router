@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -14,30 +13,27 @@ import (
 )
 
 const (
-	claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
-	codexUsageURL  = "https://chatgpt.com/backend-api/wham/usage"
+	codexUsageURL = "https://chatgpt.com/backend-api/wham/usage"
+	maxUsageBytes = 128 * 1024
 )
-const maxUsageBytes = 128 * 1024
 
 type credential struct {
-	Type         string `json:"type"`
-	AccessToken  string `json:"access_token"`
-	AccountUUID  string `json:"account_uuid"`
-	AccountID    string `json:"account_id"`
-	Organization string `json:"organization_uuid"`
-	Disabled     bool   `json:"disabled"`
-	ProxyURL     string `json:"proxy_url"`
-	BaseURL      string `json:"base_url"`
+	Type        string `json:"type"`
+	AccessToken string `json:"access_token"`
+	AccountID   string `json:"account_id"`
+	Disabled    bool   `json:"disabled"`
+	ProxyURL    string `json:"proxy_url"`
+	BaseURL     string `json:"base_url"`
 }
 
 type accountIdentity struct {
-	uuid, id, organization string
-	tokenHash              [sha256.Size]byte
+	id        string
+	tokenHash [sha256.Size]byte
 }
 
 func (c credential) identity() accountIdentity {
-	key := accountIdentity{uuid: c.AccountUUID, id: c.AccountID, organization: c.Organization}
-	if c.AccountUUID == "" && c.AccountID == "" {
+	key := accountIdentity{id: c.AccountID}
+	if c.AccountID == "" {
 		key.tokenHash = sha256.Sum256([]byte(c.AccessToken))
 	}
 	return key
@@ -54,8 +50,6 @@ type quotaSnapshot struct {
 	OtherLong *quotaWindow    `json:"other_long,omitempty"`
 	Blocked   bool            `json:"blocked,omitempty"`
 	FiveHour  *quotaWindow    `json:"five_hour,omitempty"`
-	Sonnet    *quotaWindow    `json:"seven_day_sonnet,omitempty"`
-	Opus      *quotaWindow    `json:"seven_day_opus,omitempty"`
 	PlanType  string          `json:"plan_type,omitempty"`
 	ReadAt    time.Time       `json:"read_at"`
 	Identity  accountIdentity `json:"-"`
@@ -72,18 +66,7 @@ func validateWindow(w *quotaWindow, required bool) bool {
 	return w.ResetsAt != nil && !w.ResetsAt.IsZero() || !required && *w.Utilization == 0
 }
 
-func parseQuota(raw []byte) (quotaSnapshot, error) {
-	var snap quotaSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return quotaSnapshot{}, &quotaError{code: "invalid_quota_json"}
-	}
-	if !validateWindow(&snap.Weekly, true) || !validateWindow(snap.FiveHour, false) || !validateWindow(snap.Sonnet, false) || !validateWindow(snap.Opus, false) {
-		return quotaSnapshot{}, &quotaError{code: "invalid_quota_windows"}
-	}
-	return snap, nil
-}
-
-func (s quotaSnapshot) availability(model string, now time.Time, maxAge time.Duration) string {
+func (s *quotaSnapshot) availability(now time.Time, maxAge time.Duration) string {
 	if s.ReadAt.IsZero() || now.Before(s.ReadAt) || now.Sub(s.ReadAt) >= maxAge {
 		return "stale"
 	}
@@ -93,17 +76,6 @@ func (s quotaSnapshot) availability(model string, now time.Time, maxAge time.Dur
 	for _, w := range []*quotaWindow{&s.Weekly, s.FiveHour, s.OtherLong} {
 		if state := w.availability(now); state != "ready" {
 			return state
-		}
-	}
-	if s.Sonnet != nil || s.Opus != nil {
-		model = strings.ToLower(model)
-		if strings.Contains(model, "sonnet") {
-			if state := s.Sonnet.availability(now); state != "ready" {
-				return state
-			}
-		}
-		if strings.Contains(model, "opus") {
-			return s.Opus.availability(now)
 		}
 	}
 	return "ready"
@@ -152,8 +124,7 @@ type quotaError struct {
 func (e *quotaError) Error() string { return e.code }
 
 func (cred credential) validate() error {
-	provider := strings.ToLower(strings.TrimSpace(cred.Type))
-	if (provider != "claude" && provider != "codex") || cred.Disabled || strings.TrimSpace(cred.AccessToken) == "" {
+	if !isCodex(cred.Type) || cred.Disabled || strings.TrimSpace(cred.AccessToken) == "" {
 		return &quotaError{code: "ineligible_credential"}
 	}
 	// Quota polling connects directly; refuse rather than bypass a per-auth proxy or custom endpoint.
@@ -167,24 +138,15 @@ func (f *httpQuotaFetcher) Fetch(ctx context.Context, cred credential) (quotaSna
 	if err := cred.validate(); err != nil {
 		return quotaSnapshot{}, err
 	}
-	provider := strings.ToLower(strings.TrimSpace(cred.Type))
-	usageURL := claudeUsageURL
-	if provider == "codex" {
-		usageURL = codexUsageURL
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, usageURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexUsageURL, nil)
 	if err != nil {
 		return quotaSnapshot{}, &quotaError{code: "quota_request_failed"}
 	}
 	req.Header.Set("Authorization", "Bearer "+cred.AccessToken)
 	req.Header.Set("Accept", "application/json")
-	if provider == "claude" {
-		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	} else {
-		req.Header.Set("User-Agent", "codex_cli_rs/0.76.0")
-		if strings.TrimSpace(cred.AccountID) != "" {
-			req.Header.Set("Chatgpt-Account-Id", cred.AccountID)
-		}
+	req.Header.Set("User-Agent", pluginID+"/"+pluginVersion)
+	if strings.TrimSpace(cred.AccountID) != "" {
+		req.Header.Set("Chatgpt-Account-Id", cred.AccountID)
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -202,17 +164,12 @@ func (f *httpQuotaFetcher) Fetch(ctx context.Context, cred credential) (quotaSna
 	if err != nil || len(body) > maxUsageBytes {
 		return quotaSnapshot{}, &quotaError{code: "invalid_quota_body"}
 	}
-	var snap quotaSnapshot
-	if provider == "claude" {
-		snap, err = parseQuota(body)
-	} else {
-		snap, err = parseCodexQuota(body, time.Now().UTC())
-	}
+	now := time.Now().UTC()
+	snap, err := parseCodexQuota(body, now)
 	if err != nil {
 		return quotaSnapshot{}, err
 	}
-	snap.ReadAt = time.Now().UTC()
-	snap.Provider = provider
+	snap.ReadAt = now
 	snap.Identity = cred.identity()
 	return snap, nil
 }

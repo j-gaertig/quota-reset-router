@@ -21,13 +21,12 @@ from pathlib import Path
 PLUGIN = "quota-reset-router-jg"
 STATUS = "/v0/management/plugins/" + PLUGIN + "/status"
 CONFIG = "/v0/management/plugins/" + PLUGIN + "/config"
-MODEL = "claude-opus-4-6"
 CODEX_MODEL = "gpt-5.6-luna"
 
 
 def main():
     assert os.environ.get("PLUGIN_ISOLATED_TEST") == "1", (
-        "Requires api.anthropic.com and chatgpt.com pinned to 127.0.0.1, as in the "
+        "Requires chatgpt.com pinned to 127.0.0.1, as in the "
         "Linux test container or macOS CI"
     )
     if len(sys.argv) != 4:
@@ -40,15 +39,13 @@ def main():
         line.split()[::-1] for line in checksums_path.read_text().splitlines()
     )
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == checksums[archive.name]
-    claude_ids = ["a-seven-days", "b-two-days", "c-one-day", "z-five-hours"]
-    codex_ids = ["codex-later", "codex-sooner"]
-    ids = claude_ids + codex_ids
-    durations = dict(zip(claude_ids, [168, 48, 24, 5]))
-    durations.update({"codex-later": 48, "codex-sooner": 5})
+    durations = {"codex-later": 48, "codex-sooner": 5}
+    ids = list(durations)
     exhausted, reject_messages = set(), set()
     quota_failure = False
     fixture_errors = []
     messages = []
+    polls = []
 
     def deadline(hours):
         return (
@@ -58,9 +55,7 @@ def main():
     class Fixture(http.server.BaseHTTPRequestHandler):
         def account(self):
             auth = self.headers.get("Authorization", "")
-            token = auth.removeprefix("Bearer sk-ant-oat-test-").removeprefix(
-                "Bearer codex-token-"
-            )
+            token = auth.removeprefix("Bearer codex-token-")
             if token not in ids:
                 fixture_errors.append("unknown synthetic account")
             return token
@@ -74,152 +69,72 @@ def main():
             self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path not in ("/api/oauth/usage", "/backend-api/wham/usage"):
+            if self.path != "/backend-api/wham/usage":
                 fixture_errors.append("unexpected GET " + self.path)
                 return self.send_json(404, {})
             account = self.account()
+            polls.append(account)
             if quota_failure:
                 return self.send_json(503, {"error": "synthetic quota outage"})
-            if self.path == "/api/oauth/usage":
-                body = {
-                    "seven_day": {
-                        "utilization": 20,
-                        "resets_at": deadline(durations[account]),
+            if self.headers.get("Chatgpt-Account-Id") != account:
+                fixture_errors.append("wrong Codex account in quota request")
+            body = {
+                "plan_type": "plus",
+                "rate_limit": {
+                    "allowed": account not in exhausted,
+                    "limit_reached": account in exhausted,
+                    "primary_window": {
+                        "used_percent": 20,
+                        "limit_window_seconds": 18000,
+                        "reset_after_seconds": 7200,
                     },
-                    "five_hour": {
-                        "utilization": 100 if account in exhausted else 0,
-                        "resets_at": deadline(2)
-                        if account in exhausted
-                        else deadline(1)
-                        if account == claude_ids[0]
-                        else None,
+                    "secondary_window": {
+                        "used_percent": 20,
+                        "limit_window_seconds": 604800,
+                        "reset_after_seconds": durations[account] * 3600,
                     },
-                }
-            else:
-                if self.headers.get("Chatgpt-Account-Id") != account:
-                    fixture_errors.append("wrong Codex account in quota request")
-                body = {
-                    "plan_type": "plus",
-                    "rate_limit": {
-                        "allowed": account not in exhausted,
-                        "limit_reached": account in exhausted,
-                        "primary_window": {
-                            "used_percent": 20,
-                            "limit_window_seconds": 18000,
-                            "reset_after_seconds": 7200,
-                        },
-                        "secondary_window": {
-                            "used_percent": 20,
-                            "limit_window_seconds": 604800,
-                            "reset_after_seconds": durations[account] * 3600,
-                        },
-                    },
-                }
+                },
+            }
             self.send_json(200, body)
 
         def do_POST(self):
             path = self.path.split("?")[0]
-            if path not in ("/v1/messages", "/backend-api/codex/responses"):
+            if path != "/backend-api/codex/responses":
                 fixture_errors.append("unexpected POST " + self.path)
                 return self.send_json(404, {})
             account = self.account()
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.rfile.read(int(self.headers["Content-Length"]))
             messages.append(account)
-            if path == "/backend-api/codex/responses":
-                if account in reject_messages:
-                    return self.send_json(
-                        429,
-                        {
-                            "error": {
-                                "type": "usage_limit_reached",
-                                "message": "synthetic limit",
-                                "resets_in_seconds": 60,
-                            }
-                        },
-                    )
-                response = {
-                    "id": "resp_synthetic",
-                    "object": "response",
-                    "status": "completed",
-                    "model": CODEX_MODEL,
-                    "output": [
-                        {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": account}],
-                        }
-                    ],
-                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-                }
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                event = {"type": "response.completed", "response": response}
-                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
-                return
             if account in reject_messages:
                 return self.send_json(
                     429,
                     {
-                        "type": "error",
                         "error": {
-                            "type": "rate_limit_error",
-                            "message": "synthetic account exhausted",
-                        },
+                            "type": "usage_limit_reached",
+                            "message": "synthetic limit",
+                            "resets_in_seconds": 60,
+                        }
                     },
                 )
-            message = {
-                "id": "msg_synthetic",
-                "type": "message",
-                "role": "assistant",
-                "model": MODEL,
-                "content": [{"type": "text", "text": account}],
-                "stop_reason": "end_turn",
-                "stop_sequence": None,
-                "usage": {"input_tokens": 1, "output_tokens": 1},
+            response = {
+                "id": "resp_synthetic",
+                "object": "response",
+                "status": "completed",
+                "model": CODEX_MODEL,
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": account}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
             }
-            if not body.get("stream"):
-                return self.send_json(200, message)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            start = dict(message, content=[], stop_reason=None)
-            events = [
-                ("message_start", {"type": "message_start", "message": start}),
-                (
-                    "content_block_start",
-                    {
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {"type": "text", "text": ""},
-                    },
-                ),
-                (
-                    "content_block_delta",
-                    {
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "text_delta", "text": account},
-                    },
-                ),
-                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-                (
-                    "message_delta",
-                    {
-                        "type": "message_delta",
-                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                        "usage": {"output_tokens": 1},
-                    },
-                ),
-                ("message_stop", {"type": "message_stop"}),
-            ]
-            for event, payload in events:
-                self.wfile.write(
-                    (
-                        "event: " + event + "\ndata: " + json.dumps(payload) + "\n\n"
-                    ).encode()
-                )
-            self.wfile.flush()
+            event = {"type": "response.completed", "response": response}
+            self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
 
         def log_message(self, format, *args):
             pass
@@ -261,9 +176,9 @@ def main():
                     "-out",
                     str(cert),
                     "-subj",
-                    "/CN=api.anthropic.com",
+                    "/CN=chatgpt.com",
                     "-addext",
-                    "subjectAltName=DNS:api.anthropic.com,DNS:chatgpt.com",
+                    "subjectAltName=DNS:chatgpt.com",
                 ],
                 check=True,
                 capture_output=True,
@@ -290,15 +205,9 @@ def main():
             (auths / (account + ".json")).write_text(
                 json.dumps(
                     {
-                        "type": "claude" if account in claude_ids else "codex",
-                        "access_token": (
-                            "sk-ant-oat-test-"
-                            if account in claude_ids
-                            else "codex-token-"
-                        )
-                        + account,
-                        "account_uuid": account if account in claude_ids else "",
-                        "account_id": account if account in codex_ids else "",
+                        "type": "codex",
+                        "access_token": "codex-token-" + account,
+                        "account_id": account,
                         "email": account + "@example.invalid",
                         "expired": "2099-01-01T00:00:00Z",
                         "last_refresh": deadline(0),
@@ -399,76 +308,48 @@ plugins:
                 "plugin reconfigure",
             )
 
-        def message(stream=False):
+        def codex(stream=False):
             raw = api(
-                "/v1/messages",
+                "/v1/responses",
                 "POST",
                 {
-                    "model": MODEL,
-                    "max_tokens": 16,
+                    "model": CODEX_MODEL,
+                    "input": "Synthetic routing test",
                     "stream": stream,
-                    "messages": [{"role": "user", "content": "Synthetic routing test"}],
                 },
                 False,
             )
             if stream:
                 return raw.decode()
-            return json.loads(raw)["content"][0]["text"]
-
-        def codex():
-            raw = api(
-                "/v1/responses",
-                "POST",
-                {"model": CODEX_MODEL, "input": "Synthetic routing test"},
-                False,
-            )
             return json.loads(raw)["output"][0]["content"][0]["text"]
 
         try:
             wait_for(lambda: ready("shadow"), "startup and quota discovery")
             assert status()["selection_policy"] == "weekly_reset_first"
-            assert message() == "a-seven-days", "shadow changed built-in routing"
-            assert status()["last_decision"]["auth_id"] == "z-five-hours.json"
-            assert status()["last_decision"]["reason"] == "earliest_weekly_reset"
             assert codex() == "codex-later", "shadow changed Codex fill-first routing"
             assert status()["last_decision"]["auth_id"] == "codex-sooner.json"
             configure("active")
             assert [codex() for _ in range(5)] == ["codex-sooner"] * 5
-            assert message() == "z-five-hours"
-            assert "z-five-hours" in message(True), "streaming routing failed"
+            assert "codex-sooner" in codex(True), "streaming routing failed"
             with ThreadPoolExecutor(max_workers=8) as pool:
                 assert (
                     list(pool.map(lambda _: codex(), range(32)))
                     == ["codex-sooner"] * 32
                 )
-                assert (
-                    list(pool.map(lambda _: message(), range(32)))
-                    == ["z-five-hours"] * 32
-                )
             end, soaked = time.monotonic() + soak, 0
             with ThreadPoolExecutor(max_workers=16) as pool:
                 while time.monotonic() < end:
-                    replies = list(
-                        pool.map(
-                            lambda i: codex() if i % 2 else message(i % 4 == 0),
-                            range(64),
-                        )
-                    )
-                    assert all(
-                        ("codex-sooner" if i % 2 else "z-five-hours") in reply
-                        for i, reply in enumerate(replies)
-                    ), "soak routing failed"
+                    replies = list(pool.map(lambda i: codex(i % 4 == 0), range(64)))
+                    unexpected = [r for r in replies if "codex-sooner" not in r]
+                    assert not unexpected, (unexpected[:1], polls, status())
                     soaked += len(replies)
-            exhausted.update(["z-five-hours", "codex-sooner"])
+            exhausted.add("codex-sooner")
             configure("active", "1m")
             assert codex() == "codex-later", "ignored account-level Codex limit"
-            assert message() == "c-one-day", "short-window exhausted account selected"
             exhausted.clear()
-            durations["z-five-hours"] = 169
             durations["codex-sooner"] = 120
             configure("active")
             assert codex() == "codex-later", "Codex reset rollover failed"
-            assert message() == "c-one-day", "reset rollover ordering failed"
             quota_failure = True
             api(CONFIG, "PATCH", {"poll_interval": "1m"})
             wait_for(
@@ -481,28 +362,23 @@ plugins:
                 ),
                 "quota outage",
             )
-            assert message() == "a-seven-days", (
+            assert codex() == "codex-later", (
                 "quota outage did not delegate to fill-first"
             )
             quota_failure = False
-            durations["z-five-hours"] = 5
             durations["codex-sooner"] = 5
             configure("active")
             assert codex() == "codex-sooner", "Codex recovery failed"
             reject_messages.add("codex-sooner")
             assert codex() == "codex-later", "Codex retry did not switch accounts"
             assert messages[-2:] == ["codex-sooner", "codex-later"], messages[-2:]
-            reject_messages.add("z-five-hours")
-            assert message() == "c-one-day", (
-                "host 429 retry did not select next available account"
-            )
             api(
                 "/v0/management/plugins/" + PLUGIN + "/enabled",
                 "PATCH",
                 {"enabled": False},
             )
             wait_for(
-                lambda: message() == "a-seven-days",
+                lambda: codex() == "codex-later",
                 "disable and original routing recovery",
             )
             for path in auths.glob("*.json"):
@@ -513,7 +389,7 @@ plugins:
             assert not fixture_errors, fixture_errors
             soak_note = f"{soaked} requests in a {soak:.0f} s soak, " if soak else ""
             print(
-                "PASS: official release checksum verified; Codex and Claude shadow/active, streaming, 32 concurrent requests, "
+                "PASS: official release checksum verified; Codex shadow/active, streaming, 32 concurrent requests, "
                 + soak_note
                 + "exhaustion, reset rollover, quota outage, 429 failover, hot-disable rollback; RSS "
                 + rss_kib(proc.pid)

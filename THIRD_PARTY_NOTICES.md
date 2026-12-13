@@ -2,9 +2,10 @@
 
 Binary releases of quota-reset-router statically link code from the projects below.
 
-## CLIProxyAPI plugin SDK
+## CLIProxyAPI plugin SDK and MoeGo
 
-- Module: `github.com/router-for-me/CLIProxyAPI/v7` v7.3.15 (packages `sdk/pluginabi`, `sdk/pluginapi`)
+- Module: `github.com/router-for-me/CLIProxyAPI/v8` v8.1.23 (packages `sdk/pluginabi`, `sdk/pluginapi`)
+- Module: `github.com/MoeForge/moego` v0.1.0-alpha.5
 - License: MIT
 
 ```text
@@ -12,6 +13,7 @@ MIT License
 
 Copyright (c) 2025-2005.9 Luis Pater
 Copyright (c) 2025.9-present Router-For.ME
+Copyright (c) 2026 Calcium-Ion
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

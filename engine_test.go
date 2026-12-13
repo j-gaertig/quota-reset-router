@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 var testNow = time.Date(2026, 9, 23, 12, 0, 0, 0, time.UTC)
@@ -23,16 +23,18 @@ func testSnapshot(id string, reset time.Duration) quotaSnapshot {
 	return quotaSnapshot{
 		Weekly:   quotaWindow{Utilization: ptr(25.0), ResetsAt: ptr(testNow.Add(reset))},
 		FiveHour: &quotaWindow{Utilization: ptr(0.0)},
-		ReadAt:   testNow, Identity: (credential{Type: "claude", AccountUUID: id}).identity(),
+		ReadAt:   testNow, Identity: (credential{Type: "codex", AccountID: id}).identity(),
 	}
 }
 
-func testCandidate(id string) pluginapi.SchedulerAuthCandidate {
-	return pluginapi.SchedulerAuthCandidate{ID: id, Provider: "claude", Status: "active", Metadata: map[string]any{"account_uuid": id}}
+func testCandidate(id string) pickCandidate {
+	c := pickCandidate{ID: id, Provider: "codex", Status: "active"}
+	c.Metadata.AccountID = id
+	return c
 }
 
-func testRequest(ids ...string) pluginapi.SchedulerPickRequest {
-	req := pluginapi.SchedulerPickRequest{Provider: "claude", Providers: []string{"claude"}, Model: "claude-sonnet-4-6"}
+func testRequest(ids ...string) pickRequest {
+	req := pickRequest{Provider: "codex", Providers: []string{"codex"}}
 	for _, id := range ids {
 		req.Candidates = append(req.Candidates, testCandidate(id))
 	}
@@ -64,142 +66,63 @@ func TestChooseWeeklyOrderAndHostEligibility(t *testing.T) {
 	}
 }
 
-func TestWeeklyResetPriorityIgnoresEarlierShortWindow(t *testing.T) {
-	for _, provider := range []string{"claude", "codex"} {
-		t.Run(provider, func(t *testing.T) {
-			weeklyLater := testSnapshot("weekly-later", 96*time.Hour)
-			weeklyLater.FiveHour = &quotaWindow{Utilization: ptr(10.0), ResetsAt: ptr(testNow.Add(2 * time.Hour))}
-			weeklySooner := testSnapshot("weekly-sooner", 20*time.Hour)
-			weeklySooner.Weekly.Utilization = ptr(20.0)
-			weeklySooner.FiveHour = &quotaWindow{Utilization: ptr(0.0)}
-			states := map[string]accountState{
-				"weekly-later":  {Provider: provider, Snapshot: &weeklyLater},
-				"weekly-sooner": {Provider: provider, Snapshot: &weeklySooner},
-			}
-			model := "claude-opus-4-6"
-			if provider == "codex" {
-				model = "gpt-5.5"
-			}
-			req := pluginapi.SchedulerPickRequest{
-				Provider: provider, Providers: []string{provider}, Model: model,
-				Candidates: []pluginapi.SchedulerAuthCandidate{
-					{ID: "weekly-later", Provider: provider, Status: "active"},
-					{ID: "weekly-sooner", Provider: provider, Status: "active"},
-				},
-			}
-			if got := choose(req, states, testNow, time.Hour); got.AuthID != "weekly-sooner" {
-				t.Fatalf("weekly reset in 20h must beat weekly reset in 96h regardless of 2h short window: %+v", got)
-			}
-			weeklySooner.FiveHour = &quotaWindow{Utilization: ptr(100.0), ResetsAt: ptr(testNow.Add(4 * time.Hour))}
-			if got := choose(req, states, testNow, time.Hour); got.AuthID != "weekly-later" {
-				t.Fatalf("exhausted five-hour quota must still exclude the sooner account: %+v", got)
-			}
-		})
-	}
-}
-
-func TestChooseCodexPoolIsIndependentFromClaudePool(t *testing.T) {
-	states := map[string]accountState{
-		"claude":       {Provider: "claude", Snapshot: ptr(testSnapshot("claude", 24*time.Hour))},
-		"codex-later":  {Provider: "codex", Snapshot: ptr(testSnapshot("codex-later", 7*24*time.Hour))},
-		"codex-sooner": {Provider: "codex", Snapshot: ptr(testSnapshot("codex-sooner", 2*time.Hour))},
-	}
-	for _, id := range []string{"codex-later", "codex-sooner"} {
-		states[id].Snapshot.Identity = (credential{Type: "codex", AccountUUID: id}).identity()
-	}
-	claudeRequest := testRequest("claude")
-	codexRequest := testRequest("codex-later", "codex-sooner")
-	codexRequest.Provider = "codex"
-	codexRequest.Providers = []string{"codex"}
-	for i := range codexRequest.Candidates {
-		codexRequest.Candidates[i].Provider = "codex"
-	}
-	if got := choose(claudeRequest, states, testNow, time.Hour); got.AuthID != "claude" {
-		t.Fatalf("Claude pool was not selected: %+v", got)
-	}
-	if got := choose(codexRequest, states, testNow, time.Hour); got.AuthID != "codex-sooner" {
-		t.Fatalf("Codex pool was not selected by reset time: %+v", got)
-	}
-}
-
 func TestChooseEdgeCases(t *testing.T) {
 	cases := []struct {
 		name   string
-		change func(*pluginapi.SchedulerPickRequest, map[string]accountState)
+		change func(*pickRequest, map[string]accountState)
 		want   string
 	}{
-		{"weekly exhausted", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"weekly exhausted", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.Weekly.Utilization = ptr(100.0)
 		}, "later"},
-		{"five hour exhausted", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"five hour exhausted", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.FiveHour.Utilization = ptr(100.0)
 		}, "later"},
-		{"weekly reset boundary", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"weekly reset boundary", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.Weekly.ResetsAt = ptr(testNow)
 		}, "later"},
-		{"short reset boundary", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"short reset boundary", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.FiveHour.ResetsAt = ptr(testNow)
 		}, "later"},
-		{"stale boundary", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"stale boundary", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.ReadAt = testNow.Add(-10 * time.Minute)
 		}, "later"},
-		{"clock rollback", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"clock rollback", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.ReadAt = testNow.Add(time.Second)
 		}, "later"},
-		{"no known quota", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"no known quota", func(_ *pickRequest, s map[string]accountState) {
 			delete(s, "soon")
 			delete(s, "later")
 		}, ""},
-		{"disabled candidate", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) {
+		{"disabled candidate", func(r *pickRequest, _ map[string]accountState) {
 			r.Candidates[0].Status = "disabled"
 		}, "later"},
-		{"disabled metadata", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) {
-			r.Candidates[0].Metadata["disabled"] = true
+		{"disabled metadata", func(r *pickRequest, _ map[string]accountState) {
+			r.Candidates[0].Metadata.Disabled = true
 		}, "later"},
-		{"replaced account", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) {
-			r.Candidates[0].Metadata["account_uuid"] = "new-account"
+		{"replaced account", func(r *pickRequest, _ map[string]accountState) {
+			r.Candidates[0].Metadata.AccountID = "new-account"
 		}, "later"},
-		{"CPA 7.3.15 omits metadata", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) { r.Candidates[0].Metadata = nil }, "soon"},
-		{"different organization", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) {
-			r.Candidates[0].Metadata["organization_uuid"] = "other"
-		}, "later"},
-		{"token rotation same account", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) {
-			r.Candidates[0].Metadata["access_token"] = "rotated"
-		}, "soon"},
-		{"higher explicit priority", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) { r.Candidates[1].Priority = 10 }, "later"},
-		{"sonnet exhausted", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
-			s["soon"].Snapshot.Sonnet = &quotaWindow{Utilization: ptr(100.0), ResetsAt: ptr(testNow.Add(time.Hour))}
-		}, "later"},
-		{"opus limit does not block sonnet", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
-			s["soon"].Snapshot.Opus = &quotaWindow{Utilization: ptr(100.0), ResetsAt: ptr(testNow.Add(time.Hour))}
-		}, "soon"},
-		{"opus exhausted", func(r *pluginapi.SchedulerPickRequest, s map[string]accountState) {
-			r.Model = "claude-opus-4-6(thinking)"
-			s["soon"].Snapshot.Opus = &quotaWindow{Utilization: ptr(100.0), ResetsAt: ptr(testNow.Add(time.Hour))}
-		}, "later"},
-		{"codex request", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) { r.Provider = "codex" }, ""},
-		{"mixed providers", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) {
-			r.Providers = []string{"claude", "codex"}
-		}, ""},
-		{"mixed candidates", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) { r.Candidates[1].Provider = "codex" }, ""},
-		{"singleton providers", func(r *pluginapi.SchedulerPickRequest, _ map[string]accountState) { r.Provider = "" }, "soon"},
-		{"short window absent", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) { s["soon"].Snapshot.FiveHour = nil }, "soon"},
-		{"short window unstarted", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"host omits metadata", func(r *pickRequest, _ map[string]accountState) { r.Candidates[0].Metadata.AccountID = "" }, "soon"},
+		{"higher explicit priority", func(r *pickRequest, _ map[string]accountState) { r.Candidates[1].Priority = 10 }, "later"},
+		{"other provider", func(r *pickRequest, _ map[string]accountState) { r.Provider = "gemini" }, ""},
+		{"mixed providers", func(r *pickRequest, _ map[string]accountState) { r.Providers = []string{"codex", "gemini"} }, ""},
+		{"mixed candidates", func(r *pickRequest, _ map[string]accountState) { r.Candidates[1].Provider = "gemini" }, ""},
+		{"singleton providers", func(r *pickRequest, _ map[string]accountState) { r.Provider = "" }, "soon"},
+		{"short window absent", func(_ *pickRequest, s map[string]accountState) { s["soon"].Snapshot.FiveHour = nil }, "soon"},
+		{"short window unstarted", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.FiveHour = &quotaWindow{Utilization: ptr(0.0)}
 		}, "soon"},
-		{"reset rolled forward", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"reset rolled forward", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.Weekly.ResetsAt = ptr(testNow.Add(7 * 24 * time.Hour))
 		}, "later"},
-		{"earlier short window does not override weekly order", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"earlier short window does not override weekly order", func(_ *pickRequest, s map[string]accountState) {
 			s["later"].Snapshot.FiveHour.ResetsAt = ptr(testNow.Add(time.Minute))
 		}, "soon"},
-		{"model-specific reset does not override weekly order", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
-			s["later"].Snapshot.Sonnet = &quotaWindow{Utilization: ptr(10.0), ResetsAt: ptr(testNow.Add(time.Minute))}
-		}, "soon"},
-		{"weekly reset missing", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) {
+		{"weekly reset missing", func(_ *pickRequest, s map[string]accountState) {
 			s["soon"].Snapshot.Weekly.ResetsAt = nil
 		}, "later"},
-		{"known usable preferred over unknown", func(_ *pluginapi.SchedulerPickRequest, s map[string]accountState) { delete(s, "soon") }, "later"},
+		{"known usable preferred over unknown", func(_ *pickRequest, s map[string]accountState) { delete(s, "soon") }, "later"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -215,7 +138,7 @@ func TestChooseEdgeCases(t *testing.T) {
 
 func TestStableTieBreak(t *testing.T) {
 	states := map[string]accountState{"a": {Snapshot: ptr(testSnapshot("a", time.Hour))}, "z": {Snapshot: ptr(testSnapshot("z", time.Hour))}}
-	for _, req := range []pluginapi.SchedulerPickRequest{testRequest("z", "a"), testRequest("a", "z")} {
+	for _, req := range []pickRequest{testRequest("z", "a"), testRequest("a", "z")} {
 		if got := choose(req, states, testNow, time.Hour); got.AuthID != "a" {
 			t.Fatalf("unstable equal reset selection: %+v", got)
 		}
@@ -256,11 +179,11 @@ func testEngine(t *testing.T) (*engine, *fakeHost, *time.Time, *atomic.Int32) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "index-a", Provider: "claude"}}, creds: map[string]credential{"index-a": {Type: "claude", AccountUUID: "a", AccessToken: "SECRET_TOKEN"}}}
+	host := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "index-a", Provider: "codex"}}, creds: map[string]credential{"index-a": {Type: "codex", AccountID: "a", AccessToken: "SECRET_TOKEN"}}}
 	var calls atomic.Int32
 	e := newEngine(host, fetchFunc(func(_ context.Context, c credential) (quotaSnapshot, error) {
 		calls.Add(1)
-		s := testSnapshot(c.AccountUUID, 24*time.Hour)
+		s := testSnapshot(c.AccountID, 24*time.Hour)
 		s.ReadAt = now
 		return s, nil
 	}), cfg)
@@ -333,10 +256,11 @@ func TestRefreshFiltersRoster(t *testing.T) {
 	e, host, _, calls := testEngine(t)
 	host.creds["c"] = credential{Type: "codex", AccessToken: "codex-token"}
 	host.entries = append(host.entries,
-		pluginapi.HostAuthFileEntry{ID: "codex", AuthIndex: "c", Provider: "codex"},
-		pluginapi.HostAuthFileEntry{ID: "disabled", AuthIndex: "d", Provider: "claude", Disabled: true},
-		pluginapi.HostAuthFileEntry{ID: "runtime", AuthIndex: "r", Provider: "claude", RuntimeOnly: true},
-		pluginapi.HostAuthFileEntry{ID: "custom", AuthIndex: "b", Provider: "claude", BaseURL: "https://elsewhere.test"},
+		pluginapi.HostAuthFileEntry{ID: "codex", AuthIndex: "c", Type: "codex"},
+		pluginapi.HostAuthFileEntry{ID: "other", AuthIndex: "other", Provider: "claude"},
+		pluginapi.HostAuthFileEntry{ID: "disabled", AuthIndex: "d", Provider: "codex", Disabled: true},
+		pluginapi.HostAuthFileEntry{ID: "runtime", AuthIndex: "r", Provider: "codex", RuntimeOnly: true},
+		pluginapi.HostAuthFileEntry{ID: "custom", AuthIndex: "b", Provider: "codex", BaseURL: "https://elsewhere.test"},
 	)
 	e.refreshQuota(context.Background())
 	if calls.Load() != 2 || len(e.states) != 2 {
@@ -349,35 +273,24 @@ func TestRefreshFiltersRoster(t *testing.T) {
 	}
 }
 
-func TestRefreshReadsClaudeAndCodexWithProviderSpecificCredentials(t *testing.T) {
-	cfg, err := decodeConfig([]byte("mode: active"))
-	if err != nil {
-		t.Fatal(err)
+func TestMetadataRewritePreservesQuotaAndBackoff(t *testing.T) {
+	e, host, now, calls := testEngine(t)
+	e.refreshQuota(t.Context())
+	host.entries[0].ModTime = testNow.Add(time.Second)
+	host.entries[0].Size++
+	e.refreshQuota(t.Context())
+	if calls.Load() != 1 || !e.pick(testRequest("a")).Handled {
+		t.Fatal("metadata rewrite interrupted routing or triggered another quota request")
 	}
-	host := &fakeHost{
-		entries: []pluginapi.HostAuthFileEntry{
-			{ID: "claude", AuthIndex: "claude-index", Provider: "claude"},
-			{ID: "codex", AuthIndex: "codex-index", Provider: "codex"},
-		},
-		creds: map[string]credential{
-			"claude-index": {Type: "claude", AccountUUID: "claude", AccessToken: "claude-token"},
-			"codex-index":  {Type: "codex", AccountID: "codex-account", AccessToken: "codex-token"},
-		},
-	}
-	seen := make(map[string]string)
-	var mu sync.Mutex
-	e := newEngine(host, fetchFunc(func(_ context.Context, c credential) (quotaSnapshot, error) {
-		mu.Lock()
-		seen[c.Type] = c.AccountUUID + c.AccountID
-		mu.Unlock()
-		snapshot := testSnapshot(c.AccountUUID+c.AccountID, time.Hour)
-		snapshot.Provider = c.Type
-		snapshot.Identity = c.identity()
-		return snapshot, nil
-	}), cfg)
-	e.refreshQuota(context.Background())
-	if seen["claude"] != "claude" || seen["codex"] != "codex-account" || len(e.states) != 2 {
-		t.Fatalf("provider credentials were not read correctly: seen=%v states=%v", seen, e.states)
+	*now = now.Add(e.cfg.PollInterval)
+	e.fetcher = fetchFunc(func(context.Context, credential) (quotaSnapshot, error) {
+		return quotaSnapshot{}, &quotaError{code: "quota_http_429", retryAfter: 10 * time.Minute}
+	})
+	e.refreshQuota(t.Context())
+	host.entries[0].ModTime = *now
+	e.refreshQuota(t.Context())
+	if e.states["a"].Failures != 1 || !e.pick(testRequest("a")).Handled {
+		t.Fatal("metadata rewrite discarded Retry-After or the last usable quota")
 	}
 }
 
@@ -385,7 +298,7 @@ func TestRosterReplacementInvalidatesCacheBeforeNextPoll(t *testing.T) {
 	e, host, _, calls := testEngine(t)
 	e.refreshQuota(context.Background())
 	host.entries[0].ModTime = testNow.Add(time.Second)
-	host.creds["index-a"] = credential{Type: "claude", AccountUUID: "replacement", AccessToken: "OTHER_TOKEN"}
+	host.creds["index-a"] = credential{Type: "codex", AccountID: "replacement", AccessToken: "OTHER_TOKEN"}
 	e.fetcher = fetchFunc(func(context.Context, credential) (quotaSnapshot, error) {
 		return quotaSnapshot{}, errors.New("unavailable")
 	})
@@ -394,7 +307,7 @@ func TestRosterReplacementInvalidatesCacheBeforeNextPoll(t *testing.T) {
 		t.Fatal("replacement inherited previous account quota")
 	}
 	req := testRequest("a")
-	req.Candidates[0].Metadata = nil
+	req.Candidates[0].Metadata.AccountID = ""
 	if got := e.pick(req); got.Handled {
 		t.Fatal("replaced account was routed with old quota")
 	}
@@ -470,19 +383,15 @@ func TestRefreshNearResetAndPastReset(t *testing.T) {
 }
 
 func TestCodexIdentityAndRotation(t *testing.T) {
-	cred := credential{Type: "codex", AccountID: "one", AccessToken: "old"}
-	s := testSnapshot("a", time.Hour)
-	s.Identity = cred.identity()
-	states := map[string]accountState{"a": {Provider: "codex", Snapshot: &s}}
-	req := pluginapi.SchedulerPickRequest{Provider: "codex", Candidates: []pluginapi.SchedulerAuthCandidate{
-		{ID: "a", Provider: "codex", Metadata: map[string]any{"account_id": "one", "access_token": "new"}},
-	}}
-	if choose(req, states, testNow, time.Minute).AuthID != "a" {
+	c := credential{Type: "codex", AccountID: "one", AccessToken: "old"}
+	key := c.identity()
+	c.AccessToken = "new"
+	if key != c.identity() {
 		t.Fatal("token rotation invalidated the same account")
 	}
-	req.Candidates[0].Metadata = map[string]any{"account_id": "two"}
-	if choose(req, states, testNow, time.Minute).AuthID != "" {
-		t.Fatal("reused quota for a different Codex account")
+	c.AccountID = "two"
+	if key == c.identity() {
+		t.Fatal("account replacement kept the same identity")
 	}
 }
 
@@ -491,7 +400,7 @@ func TestChangedCredentialCannotInheritQuota(t *testing.T) {
 		name   string
 		change func(*credential)
 	}{
-		{"provider", func(c *credential) { c.Type = "codex" }},
+		{"provider", func(c *credential) { c.Type = "gemini" }},
 		{"disabled", func(c *credential) { c.Disabled = true }},
 		{"proxy", func(c *credential) { c.ProxyURL = "http://proxy.test" }},
 		{"missing token", func(c *credential) { c.AccessToken = "" }},

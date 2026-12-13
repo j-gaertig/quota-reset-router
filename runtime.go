@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const statusPath = "/v0/management/plugins/" + pluginID + "/status"
@@ -60,7 +60,7 @@ func (p *pluginRuntime) handle(method string, raw []byte) []byte {
 		p.stop()
 		return success(struct{}{})
 	case pluginabi.MethodSchedulerPick:
-		var req pluginapi.SchedulerPickRequest
+		var req pickRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return success(pluginapi.SchedulerPickResponse{})
 		}
@@ -149,7 +149,7 @@ func registration() any {
 	}{
 		pluginabi.SchemaVersion,
 		pluginapi.Metadata{Name: pluginID, Version: pluginVersion, Author: "Shreyash (webdevcaptain), j-gaertig", GitHubRepository: "https://github.com/j-gaertig/quota-reset-router", ConfigFields: []pluginapi.ConfigField{
-			{Name: "mode", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"shadow", "active"}, Description: "Shadow records decisions without changing routing. Active selects the earliest weekly reset."},
+			{Name: "mode", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"shadow", "active"}, Description: "Shadow previews Codex routing. Active selects the earliest weekly or monthly reset."},
 			{Name: "poll_interval", Type: pluginapi.ConfigFieldTypeString, Description: "Quota refresh interval, 1m to 1h. Default 5m."},
 			{Name: "max_age", Type: pluginapi.ConfigFieldTypeString, Description: "Maximum quota cache age. Default 10m."},
 			{Name: "request_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "Background quota request timeout, 1s to 30s. Default 10s."},

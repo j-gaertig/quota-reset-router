@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestConfigValidation(t *testing.T) {
@@ -53,7 +53,7 @@ func TestRuntimeRegistrationReconfigureShutdown(t *testing.T) {
 	if env := decodeEnvelope(t, p.handle(pluginabi.MethodPluginRegister, []byte(`{}`)), &reg); !env.OK {
 		t.Fatalf("register: %s", env.Error)
 	}
-	if reg.SchemaVersion != 6 || !reg.Capabilities["scheduler"] || !reg.Capabilities["management_api"] || len(reg.Capabilities) != 2 {
+	if reg.SchemaVersion != pluginabi.SchemaVersion || !reg.Capabilities["scheduler"] || !reg.Capabilities["management_api"] || len(reg.Capabilities) != 2 {
 		t.Fatalf("unexpected capabilities: %+v", reg)
 	}
 	if p.active.Load().cfg.Mode != "shadow" {
@@ -115,6 +115,44 @@ func TestRuntimeManagementIsReadOnlyAndSanitized(t *testing.T) {
 	}
 }
 
+func TestV8SchedulerContract(t *testing.T) {
+	e, _, _, _ := testEngine(t)
+	e.refreshQuota(t.Context())
+	p := &pluginRuntime{}
+	p.active.Store(e)
+	req := pluginapi.SchedulerPickRequest{
+		Provider: "codex", Providers: []string{"codex"},
+		Options: pluginapi.SchedulerOptions{Headers: map[string][]string{"X-Test": {"ignored"}}},
+		Candidates: []pluginapi.SchedulerAuthCandidate{
+			{ID: "a", Provider: "codex", Attributes: map[string]string{"label": "test"}},
+		},
+	}
+	pick := func() pluginapi.SchedulerPickResponse {
+		t.Helper()
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out pluginapi.SchedulerPickResponse
+		if env := decodeEnvelope(t, p.handle(pluginabi.MethodSchedulerPick, raw), &out); !env.OK {
+			t.Fatal(env.Error)
+		}
+		return out
+	}
+	if got := pick(); !got.Handled || got.AuthID != "a" {
+		t.Fatalf("unexpected v8 pick: %+v", got)
+	}
+	req.Candidates[0].Metadata = map[string]any{"account_id": "replacement"}
+	if pick().Handled {
+		t.Fatal("selected a replacement account using cached quota")
+	}
+	req.Candidates[0].Metadata = nil
+	req.Provider, req.Providers, req.Candidates[0].Provider = "claude", []string{"claude"}, "claude"
+	if pick().Handled {
+		t.Fatal("handled a non-Codex request")
+	}
+}
+
 func TestConcurrentReconfigureAndPicks(t *testing.T) {
 	p := &pluginRuntime{host: &fakeHost{}}
 	defer p.stop()
@@ -126,7 +164,7 @@ func TestConcurrentReconfigureAndPicks(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				p.handle(pluginabi.MethodSchedulerPick, []byte(`{"Provider":"claude"}`))
+				p.handle(pluginabi.MethodSchedulerPick, []byte(`{"Provider":"codex"}`))
 			}
 		}()
 	}

@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
@@ -124,7 +124,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		cred, err := e.readCredential(state.Index, state.Provider)
+		cred, err := e.readCredential(state.Index)
 		if state.Snapshot != nil && (err != nil || state.Snapshot.Identity != cred.identity()) {
 			state.Snapshot = nil
 			e.store(id, state)
@@ -147,29 +147,38 @@ func (e *engine) reconcile(entries []pluginapi.HostAuthFileEntry) map[string]acc
 	now := e.now()
 	states := make(map[string]accountState, len(entries))
 	due := make(map[string]accountState)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.listErr = ""
+	// refresh serializes writers. Keep serving the current roster while the host
+	// confirms whether a rewritten file still belongs to the same account.
 	for _, entry := range entries {
 		provider := entry.Provider
 		if provider == "" {
 			provider = entry.Type
 		}
-		provider = strings.ToLower(strings.TrimSpace(provider))
-		if (provider != "claude" && provider != "codex") || entry.Disabled || strings.EqualFold(entry.Status, "disabled") || entry.RuntimeOnly || entry.ID == "" || entry.AuthIndex == "" || entry.BaseURL != "" {
+		if !isCodex(provider) || entry.Disabled || strings.EqualFold(entry.Status, "disabled") || entry.RuntimeOnly || entry.ID == "" || entry.AuthIndex == "" || entry.BaseURL != "" {
 			continue
 		}
 		state := e.states[entry.ID]
 		stamp := credentialStamp{entry.Path, entry.Account, entry.Email, entry.Size, entry.ModTime}
-		if state.Index != entry.AuthIndex || state.Provider != provider || state.Stamp != stamp {
-			state = accountState{Index: entry.AuthIndex, Provider: provider, Stamp: stamp}
+		if state.Index != entry.AuthIndex {
+			state = accountState{Index: entry.AuthIndex, Provider: "codex"}
+		} else if state.Stamp != stamp {
+			// CLIProxyAPI v8 also rewrites auth files after successful requests.
+			// A metadata-only write must not cause a routing gap or a new poll.
+			cred, err := e.readCredential(entry.AuthIndex)
+			if err != nil || state.Snapshot == nil || state.Snapshot.Identity != cred.identity() {
+				state = accountState{Index: entry.AuthIndex, Provider: "codex"}
+			}
 		}
+		state.Stamp = stamp
 		states[entry.ID] = state
 		if !now.Before(state.NextRefresh) {
 			due[entry.ID] = state
 		}
 	}
+	e.mu.Lock()
+	e.listErr = ""
 	e.states = states
+	e.mu.Unlock()
 	return due
 }
 
@@ -201,7 +210,7 @@ func (state *accountState) record(snap quotaSnapshot, err error, now time.Time, 
 	state.NextRefresh = now.Add(delay)
 }
 
-func (e *engine) readCredential(index, provider string) (credential, error) {
+func (e *engine) readCredential(index string) (credential, error) {
 	raw, err := e.host.Get(index)
 	if err != nil {
 		return credential{}, &quotaError{code: "credential_read_failed"}
@@ -210,10 +219,9 @@ func (e *engine) readCredential(index, provider string) (credential, error) {
 	if err := json.Unmarshal(raw, &cred); err != nil {
 		return credential{}, &quotaError{code: "credential_decode_failed"}
 	}
-	if kind := strings.TrimSpace(cred.Type); kind != "" && !strings.EqualFold(kind, provider) {
-		return credential{}, &quotaError{code: "credential_provider_mismatch"}
+	if strings.TrimSpace(cred.Type) == "" {
+		cred.Type = "codex"
 	}
-	cred.Type = provider
 	if err := cred.validate(); err != nil {
 		return credential{}, err
 	}
@@ -233,7 +241,7 @@ func (e *engine) fetch(ctx context.Context, cred credential) (snap quotaSnapshot
 
 func nextRefresh(s quotaSnapshot, now time.Time, interval time.Duration) time.Time {
 	next := now.Add(interval)
-	for _, w := range []*quotaWindow{&s.Weekly, s.OtherLong, s.FiveHour, s.Sonnet, s.Opus} {
+	for _, w := range []*quotaWindow{&s.Weekly, s.OtherLong, s.FiveHour} {
 		if w != nil && w.ResetsAt != nil {
 			at := w.ResetsAt.Add(5 * time.Second)
 			if !at.After(now) {
@@ -247,59 +255,52 @@ func nextRefresh(s quotaSnapshot, now time.Time, interval time.Duration) time.Ti
 	return next
 }
 
-func providerOnly(req pluginapi.SchedulerPickRequest, provider string) bool {
-	for _, p := range req.Providers {
-		if !strings.EqualFold(strings.TrimSpace(p), provider) {
-			return false
-		}
-	}
-	for _, c := range req.Candidates {
-		if !strings.EqualFold(strings.TrimSpace(c.Provider), provider) {
-			return false
-		}
-	}
-	return true
+// Decode only the v8 scheduler fields used for routing. Skip request headers,
+// plugin metadata and per-candidate attribute maps on every pick.
+type pickRequest struct {
+	Provider   string
+	Providers  []string
+	Candidates []pickCandidate
 }
 
-func candidateIdentity(c pluginapi.SchedulerAuthCandidate) accountIdentity {
-	account, _ := c.Metadata["account_uuid"].(string)
-	id, _ := c.Metadata["account_id"].(string)
-	org, _ := c.Metadata["organization_uuid"].(string)
-	token, _ := c.Metadata["access_token"].(string)
-	if account == "" && id == "" && token == "" {
-		return accountIdentity{}
+type pickCandidate struct {
+	ID, Provider, Status string
+	Priority             int
+	Metadata             struct {
+		AccountID string `json:"account_id"`
+		Disabled  bool   `json:"disabled"`
 	}
-	return (credential{AccountID: id, AccountUUID: account, Organization: org, AccessToken: token}).identity()
 }
 
-func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, maxAge time.Duration) decision {
-	provider := strings.ToLower(strings.TrimSpace(req.Provider))
-	if provider == "" && len(req.Providers) == 1 {
-		provider = strings.ToLower(strings.TrimSpace(req.Providers[0]))
+func isCodex(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), "codex")
+}
+
+func choose(req pickRequest, states map[string]accountState, now time.Time, maxAge time.Duration) decision {
+	delegate := decision{Reason: "provider_not_exclusively_supported"}
+	if !isCodex(req.Provider) && !(req.Provider == "" && len(req.Providers) == 1) {
+		return delegate
 	}
-	if provider != "claude" && provider != "codex" || !providerOnly(req, provider) {
-		return decision{Reason: "provider_not_exclusively_supported"}
+	for _, provider := range req.Providers {
+		if !isCodex(provider) {
+			return delegate
+		}
 	}
-	var best *pluginapi.SchedulerAuthCandidate
+	var best *pickCandidate
 	var reset time.Time
 	for i := range req.Candidates {
 		c := &req.Candidates[i]
-		if c.ID == "" || strings.EqualFold(c.Status, "disabled") {
+		if !isCodex(c.Provider) {
+			return delegate
+		}
+		if c.ID == "" || c.Metadata.Disabled || strings.EqualFold(c.Status, "disabled") {
 			continue
 		}
-		if disabled, _ := c.Metadata["disabled"].(bool); disabled {
+		s := states[c.ID].Snapshot
+		if s == nil || s.Weekly.ResetsAt == nil || s.availability(now, maxAge) != "ready" {
 			continue
 		}
-		state := states[c.ID]
-		s := state.Snapshot
-		if state.Provider != "" && state.Provider != provider || s == nil || s.Identity == (accountIdentity{}) || s.Weekly.ResetsAt == nil {
-			continue
-		}
-		// Hosts can omit metadata; roster changes invalidate the snapshot in that case.
-		if identity := candidateIdentity(*c); identity != (accountIdentity{}) && s.Identity != identity {
-			continue
-		}
-		if s.availability(req.Model, now, maxAge) != "ready" {
+		if id := c.Metadata.AccountID; id != "" && id != s.Identity.id {
 			continue
 		}
 		r := *s.Weekly.ResetsAt
@@ -313,7 +314,7 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 	return decision{AuthID: best.ID, Reason: "earliest_weekly_reset"}
 }
 
-func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickResponse {
+func (e *engine) pick(req pickRequest) pluginapi.SchedulerPickResponse {
 	if e.failed.Load() {
 		return pluginapi.SchedulerPickResponse{}
 	}

@@ -32,8 +32,6 @@ jobs:
         with:
           persist-credentials: false
       - run: make linux-test build zip native-test host-test load-test
-      - if: matrix.target == 'linux_amd64'
-        run: make host-test CPA_VERSION=7.3.15
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: plugin-${{ matrix.target }}
@@ -69,12 +67,12 @@ jobs:
           set -eu
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 \
             -keyout "$RUNNER_TEMP/fixture-key.pem" -out "$RUNNER_TEMP/fixture-cert.pem" \
-            -subj /CN=api.anthropic.com \
-            -addext subjectAltName=DNS:api.anthropic.com,DNS:chatgpt.com \
+            -subj /CN=chatgpt.com \
+            -addext subjectAltName=DNS:chatgpt.com \
             -addext extendedKeyUsage=serverAuth
           sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/fixture-cert.pem"
-          security verify-cert -c "$RUNNER_TEMP/fixture-cert.pem" -p ssl -s api.anthropic.com
-          echo "127.0.0.1 api.anthropic.com chatgpt.com" | sudo tee -a /etc/hosts
+          security verify-cert -c "$RUNNER_TEMP/fixture-cert.pem" -p ssl -s chatgpt.com
+          echo "127.0.0.1 chatgpt.com" | sudo tee -a /etc/hosts
           sudo dscacheutil -flushcache
           sudo killall -HUP mDNSResponder
       - run: make host-test

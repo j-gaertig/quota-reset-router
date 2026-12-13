@@ -5,7 +5,6 @@ GO_SRC_SHA256 := 7ba849c2d7d0c485c79be44670a3693106e6c16adb373d8d50f92f5bd1003c0
 CPA_VERSION := 8.1.23
 CPA_DIR := dist/cpa/$(CPA_VERSION)
 CPA_CHECKSUMS_8.1.23 := 05292711ff91111fd06f8452d03723cdd49882b0e27728ccb405ec51f56b8353
-CPA_CHECKSUMS_7.3.15 := 6f498eb22add193de5e4875ab94e2417ec2bf25f8487133e3e00bc00af663e68
 PLUGIN := $(shell sed -n 's/^const pluginID = "\(.*\)"/\1/p' config.go)
 VERSION := $(shell sed -n 's/^const pluginVersion = "\(.*\)"/\1/p' config.go)
 TARGETS := linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64
@@ -38,7 +37,7 @@ MINGW_VERSION := 10.0.0-3
 MACOS_MIN := -mmacosx-version-min=12.0
 
 docker = docker run --rm --platform linux/$(1) -v "$(CURDIR):/src" -v $(PLUGIN)-go-mod:/go/pkg/mod -v $(PLUGIN)-go-build-$(1):/root/.cache/go-build -w /src
-ISOLATED := --network none --add-host api.anthropic.com:127.0.0.1 --add-host chatgpt.com:127.0.0.1 -e PLUGIN_ISOLATED_TEST=1
+ISOLATED := --network none --add-host chatgpt.com:127.0.0.1 -e PLUGIN_ISOLATED_TEST=1
 LINUX_ONLY = $(if $(filter linux,$(TARGET_OS)),,$(error $@ loads the plugin in a Linux container; set TARGET to linux_amd64 or linux_arm64))
 
 ifeq ($(filter $(TARGET),$(TARGETS)),)

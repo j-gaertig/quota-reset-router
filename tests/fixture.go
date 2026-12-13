@@ -1,5 +1,4 @@
-// The v7 Codex transport requires HTTP/2. Terminate TLS here so the same
-// Python fixture can handle both HTTP versions without extra dependencies.
+// Terminate TLS here so the Codex fixture handles HTTP/2 without Python dependencies.
 package main
 
 import (

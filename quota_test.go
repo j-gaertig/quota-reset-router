@@ -12,44 +12,6 @@ import (
 	"time"
 )
 
-const validQuota = `{"seven_day":{"utilization":20,"resets_at":"2026-09-25T00:00:00Z"},"five_hour":{"utilization":0,"resets_at":null},"seven_day_sonnet":null,"unrecognized_field":{"value":1}}`
-
-func TestParseQuota(t *testing.T) {
-	cases := []struct {
-		name, raw string
-		valid     bool
-	}{
-		{"normal", validQuota, true},
-		{"minimal", `{"seven_day":{"utilization":0,"resets_at":"2026-09-25T00:00:00+02:00"}}`, true},
-		{"exhausted", `{"seven_day":{"utilization":100,"resets_at":"2026-09-25T00:00:00Z"}}`, true},
-		{"unknown weekly", `{"seven_day":null}`, false},
-		{"unstarted weekly", `{"seven_day":{"utilization":0,"resets_at":null}}`, false},
-		{"missing utilization", `{"seven_day":{"resets_at":"2026-09-25T00:00:00Z"}}`, false},
-		{"null utilization", `{"seven_day":{"utilization":null,"resets_at":"2026-09-25T00:00:00Z"}}`, false},
-		{"negative", `{"seven_day":{"utilization":-1,"resets_at":"2026-09-25T00:00:00Z"}}`, false},
-		{"above 100", `{"seven_day":{"utilization":101,"resets_at":"2026-09-25T00:00:00Z"}}`, false},
-		{"wrong units type", `{"seven_day":{"utilization":"20","resets_at":"2026-09-25T00:00:00Z"}}`, false},
-		{"bad timestamp", `{"seven_day":{"utilization":20,"resets_at":"tomorrow"}}`, false},
-		{"zero timestamp", `{"seven_day":{"utilization":20,"resets_at":"0001-01-01T00:00:00Z"}}`, false},
-		{"short malformed", `{"seven_day":{"utilization":20,"resets_at":"2026-09-25T00:00:00Z"},"five_hour":{"utilization":100,"resets_at":null}}`, false},
-		{"invalid JSON", `{"seven_day":`, false},
-		{"null", `null`, false},
-		{"empty", `{}`, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseQuota([]byte(tc.raw))
-			if (err == nil) != tc.valid {
-				t.Fatalf("valid=%v, error=%v", tc.valid, err)
-			}
-		})
-	}
-	snap, err := parseQuota([]byte(validQuota))
-	if err != nil || *snap.Weekly.Utilization != 20 {
-		t.Fatal("utilization must remain percentage points")
-	}
-}
-
 func TestParseCodexQuotaWindows(t *testing.T) {
 	raw := []byte(`{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":60,"limit_window_seconds":18000,"reset_at":1790172000,"reset_after_seconds":7200},"secondary_window":{"used_percent":30,"limit_window_seconds":604800,"reset_at":1790683200,"reset_after_seconds":518400}}}`)
 	snapshot, err := parseCodexQuota(raw, testNow)
@@ -111,7 +73,7 @@ func TestCodexLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.ReadAt = testNow
-			if got := s.availability("gpt-5.6-luna", testNow, time.Minute); got != tc.want {
+			if got := s.availability(testNow, time.Minute); got != tc.want {
 				t.Fatalf("got %s, want %s", got, tc.want)
 			}
 			if tc.want == "ready" && !s.Weekly.ResetsAt.Equal(testNow.Add(time.Hour)) {
@@ -151,34 +113,10 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func testCredential() credential {
-	return credential{Type: "claude", AccessToken: "SECRET_TOKEN", AccountUUID: "a"}
+	return credential{Type: "codex", AccessToken: "SECRET_TOKEN", AccountID: "a"}
 }
 
-func TestHTTPQuotaRequestAndIdentity(t *testing.T) {
-	f := newHTTPFetcher()
-	f.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != claudeUsageURL || r.Method != http.MethodGet || r.Body != nil {
-			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
-		}
-		if r.Header.Get("Authorization") != "Bearer SECRET_TOKEN" || r.Header.Get("anthropic-beta") != "oauth-2025-04-20" {
-			t.Fatal("missing OAuth headers")
-		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(validQuota))}, nil
-	})
-	snap, err := f.Fetch(context.Background(), testCredential())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snap.Identity != testCredential().identity() || snap.ReadAt.IsZero() {
-		t.Fatal("missing identity or freshness")
-	}
-	encoded, _ := json.Marshal(snap)
-	if strings.Contains(string(encoded), "SECRET_TOKEN") || strings.Contains(string(encoded), "Identity") {
-		t.Fatal("identity leaked")
-	}
-}
-
-func TestHTTPCodeQuotaRequestAndIdentity(t *testing.T) {
+func TestHTTPCodexQuotaRequestAndIdentity(t *testing.T) {
 	f := newHTTPFetcher()
 	f.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.String() != codexUsageURL || r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer CODEX_TOKEN" || r.Header.Get("Chatgpt-Account-Id") != "account-id" || r.Header.Get("User-Agent") == "" {
@@ -189,7 +127,11 @@ func TestHTTPCodeQuotaRequestAndIdentity(t *testing.T) {
 	})
 	cred := credential{Type: "codex", AccessToken: "CODEX_TOKEN", AccountID: "account-id"}
 	snapshot, err := f.Fetch(context.Background(), cred)
-	if err != nil || snapshot.Provider != "codex" || snapshot.Identity != cred.identity() {
+	encoded, _ := json.Marshal(snapshot)
+	if strings.Contains(string(encoded), cred.AccessToken) || strings.Contains(string(encoded), cred.AccountID) {
+		t.Fatal("credential leaked into quota status")
+	}
+	if err != nil || snapshot.ReadAt.IsZero() || snapshot.Provider != "codex" || snapshot.Identity != cred.identity() {
 		t.Fatalf("bad Codex fetch: %+v, %v", snapshot, err)
 	}
 }
@@ -228,7 +170,7 @@ func TestCredentialsDoNotEscapeThroughRedirects(t *testing.T) {
 	defer target.Close()
 	f := newHTTPFetcher()
 	f.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != claudeUsageURL {
+		if r.URL.String() != codexUsageURL {
 			return http.DefaultTransport.RoundTrip(r)
 		}
 		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {target.URL}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
@@ -285,16 +227,4 @@ func TestRetryAfter(t *testing.T) {
 			t.Fatalf("%s: got %s, want %s", tc.raw, got, tc.want)
 		}
 	}
-}
-
-func FuzzParseQuota(f *testing.F) {
-	f.Add([]byte(validQuota))
-	f.Add([]byte(`{"seven_day":null}`))
-	f.Add([]byte(`{}`))
-	f.Fuzz(func(t *testing.T, raw []byte) {
-		s, err := parseQuota(raw)
-		if err == nil && !validateWindow(&s.Weekly, true) {
-			t.Fatal("accepted invalid weekly quota")
-		}
-	})
 }

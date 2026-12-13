@@ -8,7 +8,7 @@ import (
 )
 
 const pluginID = "quota-reset-router-jg"
-const pluginVersion = "0.3.0"
+const pluginVersion = "0.3.1"
 
 type config struct {
 	Mode           string        `yaml:"mode" json:"mode"`
