@@ -135,14 +135,13 @@ jobs:
           path: dist/cpa
       - run: python tests/load_smoke.py dist/cpa/*/CLIProxyAPI_*_windows_amd64.zip dist/cpa/*/checksums.txt dist/release/quota-reset-router-jg_*_windows_amd64.zip
 
-  # Publishing stays manual: this job only creates a draft release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [linux, darwin, windows-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write # create the draft release
+      contents: write # publish the release
       id-token: write # sign build provenance
       attestations: write # store build provenance
     steps:
@@ -160,8 +159,8 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/release/*.zip
-      - name: Create draft release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/release/*.zip dist/release/checksums.txt
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/release/*.zip dist/release/checksums.txt
