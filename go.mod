@@ -1,4 +1,4 @@
-module github.com/webdevcaptain/quota-reset-router
+module github.com/j-gaertig/quota-reset-router
 
 go 1.26.0
 

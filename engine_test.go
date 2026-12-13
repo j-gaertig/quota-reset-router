@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
@@ -220,6 +223,7 @@ func TestStableTieBreak(t *testing.T) {
 }
 
 type fakeHost struct {
+	readyAt time.Time
 	entries []pluginapi.HostAuthFileEntry
 	creds   map[string]credential
 	listErr error
@@ -227,6 +231,9 @@ type fakeHost struct {
 }
 
 func (h *fakeHost) List() ([]pluginapi.HostAuthFileEntry, error) {
+	if time.Now().Before(h.readyAt) {
+		return nil, nil
+	}
 	return append([]pluginapi.HostAuthFileEntry(nil), h.entries...), h.listErr
 }
 
@@ -242,7 +249,7 @@ type fetchFunc func(context.Context, credential) (quotaSnapshot, error)
 
 func (f fetchFunc) Fetch(ctx context.Context, c credential) (quotaSnapshot, error) { return f(ctx, c) }
 
-func testEngine(t *testing.T) (*engine, *fakeHost, *time.Time, *int) {
+func testEngine(t *testing.T) (*engine, *fakeHost, *time.Time, *atomic.Int32) {
 	t.Helper()
 	now := testNow
 	cfg, err := decodeConfig([]byte("mode: active"))
@@ -250,9 +257,9 @@ func testEngine(t *testing.T) (*engine, *fakeHost, *time.Time, *int) {
 		t.Fatal(err)
 	}
 	host := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "index-a", Provider: "claude"}}, creds: map[string]credential{"index-a": {Type: "claude", AccountUUID: "a", AccessToken: "SECRET_TOKEN"}}}
-	calls := 0
+	var calls atomic.Int32
 	e := newEngine(host, fetchFunc(func(_ context.Context, c credential) (quotaSnapshot, error) {
-		calls++
+		calls.Add(1)
 		s := testSnapshot(c.AccountUUID, 24*time.Hour)
 		s.ReadAt = now
 		return s, nil
@@ -264,16 +271,16 @@ func testEngine(t *testing.T) (*engine, *fakeHost, *time.Time, *int) {
 func TestRefreshCadenceRemovalAndBackoff(t *testing.T) {
 	e, host, now, calls := testEngine(t)
 	e.refreshQuota(context.Background())
-	if *calls != 1 {
+	if calls.Load() != 1 {
 		t.Fatal("startup did not refresh")
 	}
 	e.refreshQuota(context.Background())
-	if *calls != 1 {
+	if calls.Load() != 1 {
 		t.Fatal("quota was polled before it was due")
 	}
 	*now = now.Add(5 * time.Minute)
 	e.refreshQuota(context.Background())
-	if *calls != 2 {
+	if calls.Load() != 2 {
 		t.Fatal("due quota was not refreshed")
 	}
 	e.fetcher = fetchFunc(func(context.Context, credential) (quotaSnapshot, error) {
@@ -324,6 +331,7 @@ func TestRefreshFailureSanitizationAndRevocation(t *testing.T) {
 
 func TestRefreshFiltersRoster(t *testing.T) {
 	e, host, _, calls := testEngine(t)
+	host.creds["c"] = credential{Type: "codex", AccessToken: "codex-token"}
 	host.entries = append(host.entries,
 		pluginapi.HostAuthFileEntry{ID: "codex", AuthIndex: "c", Provider: "codex"},
 		pluginapi.HostAuthFileEntry{ID: "disabled", AuthIndex: "d", Provider: "claude", Disabled: true},
@@ -331,7 +339,7 @@ func TestRefreshFiltersRoster(t *testing.T) {
 		pluginapi.HostAuthFileEntry{ID: "custom", AuthIndex: "b", Provider: "claude", BaseURL: "https://elsewhere.test"},
 	)
 	e.refreshQuota(context.Background())
-	if *calls != 2 || len(e.states) != 2 {
+	if calls.Load() != 2 || len(e.states) != 2 {
 		t.Fatalf("unexpected roster: %+v", e.states)
 	}
 	host.entries[0].Disabled = true
@@ -357,8 +365,11 @@ func TestRefreshReadsClaudeAndCodexWithProviderSpecificCredentials(t *testing.T)
 		},
 	}
 	seen := make(map[string]string)
+	var mu sync.Mutex
 	e := newEngine(host, fetchFunc(func(_ context.Context, c credential) (quotaSnapshot, error) {
+		mu.Lock()
 		seen[c.Type] = c.AccountUUID + c.AccountID
+		mu.Unlock()
 		snapshot := testSnapshot(c.AccountUUID+c.AccountID, time.Hour)
 		snapshot.Provider = c.Type
 		snapshot.Identity = c.identity()
@@ -379,7 +390,7 @@ func TestRosterReplacementInvalidatesCacheBeforeNextPoll(t *testing.T) {
 		return quotaSnapshot{}, errors.New("unavailable")
 	})
 	e.refreshQuota(context.Background())
-	if *calls != 1 || e.states["a"].Snapshot != nil {
+	if calls.Load() != 1 || e.states["a"].Snapshot != nil {
 		t.Fatal("replacement inherited previous account quota")
 	}
 	req := testRequest("a")
@@ -396,7 +407,7 @@ func TestShadowAndWorkerFailureDelegate(t *testing.T) {
 	if got := e.pick(testRequest("a")); got.Handled {
 		t.Fatal("shadow mode changed routing")
 	}
-	if e.last.AuthID != "a" || e.routed.Load() != 0 {
+	if e.last.AuthID != "a" || e.routed != 0 {
 		t.Fatal("shadow decision not recorded")
 	}
 	e.cfg.Mode = "active"
@@ -442,8 +453,8 @@ func TestConcurrentRefreshPicksAndStatus(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if e.routed.Load() != 1200 {
-		t.Fatalf("lost decisions: %d", e.routed.Load())
+	if e.routed != 1200 {
+		t.Fatalf("lost decisions: %d", e.routed)
 	}
 }
 
@@ -456,6 +467,116 @@ func TestRefreshNearResetAndPastReset(t *testing.T) {
 	if next := nextRefresh(s, testNow, 5*time.Minute); !next.Equal(testNow.Add(reconcileInterval)) {
 		t.Fatalf("past reset hot loop: %v", next)
 	}
+}
+
+func TestCodexIdentityAndRotation(t *testing.T) {
+	cred := credential{Type: "codex", AccountID: "one", AccessToken: "old"}
+	s := testSnapshot("a", time.Hour)
+	s.Identity = cred.identity()
+	states := map[string]accountState{"a": {Provider: "codex", Snapshot: &s}}
+	req := pluginapi.SchedulerPickRequest{Provider: "codex", Candidates: []pluginapi.SchedulerAuthCandidate{
+		{ID: "a", Provider: "codex", Metadata: map[string]any{"account_id": "one", "access_token": "new"}},
+	}}
+	if choose(req, states, testNow, time.Minute).AuthID != "a" {
+		t.Fatal("token rotation invalidated the same account")
+	}
+	req.Candidates[0].Metadata = map[string]any{"account_id": "two"}
+	if choose(req, states, testNow, time.Minute).AuthID != "" {
+		t.Fatal("reused quota for a different Codex account")
+	}
+}
+
+func TestChangedCredentialCannotInheritQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*credential)
+	}{
+		{"provider", func(c *credential) { c.Type = "codex" }},
+		{"disabled", func(c *credential) { c.Disabled = true }},
+		{"proxy", func(c *credential) { c.ProxyURL = "http://proxy.test" }},
+		{"missing token", func(c *credential) { c.AccessToken = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, host, now, calls := testEngine(t)
+			e.refreshQuota(t.Context())
+			c := host.creds["index-a"]
+			tc.change(&c)
+			host.creds["index-a"] = c
+			*now = now.Add(e.cfg.PollInterval)
+			e.refreshQuota(t.Context())
+			if calls.Load() != 1 || e.pick(testRequest("a")).Handled {
+				t.Fatal("ineligible account polled or selected")
+			}
+		})
+	}
+}
+
+func TestBoundedPollingAndShutdown(t *testing.T) {
+	e, host, _, _ := testEngine(t)
+	for i := range 10 {
+		id := fmt.Sprint(i)
+		host.entries = append(host.entries, pluginapi.HostAuthFileEntry{ID: id, AuthIndex: id, Provider: "codex"})
+		host.creds[id] = credential{Type: "codex", AccountID: id, AccessToken: "synthetic"}
+	}
+	var calls atomic.Int32
+	started := make(chan struct{}, len(host.entries))
+	e.fetcher = fetchFunc(func(ctx context.Context, _ credential) (quotaSnapshot, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-ctx.Done()
+		return quotaSnapshot{}, ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { e.refreshQuota(ctx); close(done) }()
+	for range maxParallelRefresh {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a slow account blocked the other polls")
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown blocked on a pending poll")
+	}
+	if calls.Load() != maxParallelRefresh {
+		t.Fatalf("unexpected concurrent requests: %d", calls.Load())
+	}
+}
+
+func TestWakeForImminentResetAndListFailure(t *testing.T) {
+	e, host, _, _ := testEngine(t)
+	e.fetcher = fetchFunc(func(context.Context, credential) (quotaSnapshot, error) {
+		return testSnapshot("a", 2*time.Second), nil
+	})
+	e.refreshQuota(t.Context())
+	if got := e.nextWake(reconcileInterval); got != 7*time.Second {
+		t.Fatalf("late reset refresh: %v", got)
+	}
+	host.listErr = errors.New("unavailable")
+	e.refreshQuota(t.Context())
+	if got := e.nextWake(reconcileInterval); got != reconcileInterval {
+		t.Fatalf("list failure led to a retry loop: %v", got)
+	}
+}
+
+func TestHostLoadsCredentialsAfterRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, host, _, calls := testEngine(t)
+		host.readyAt = time.Now().Add(500 * time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go e.run(ctx)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if calls.Load() != 1 || !e.pick(testRequest("a")).Handled {
+			t.Fatal("initially empty roster delayed routing")
+		}
+	})
 }
 
 func BenchmarkPick(b *testing.B) {

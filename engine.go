@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,21 +12,30 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
-const reconcileInterval = 30 * time.Second
+const (
+	reconcileInterval  = 30 * time.Second
+	maxParallelRefresh = 4
+)
 
 type authHost interface {
 	List() ([]pluginapi.HostAuthFileEntry, error)
 	Get(string) (json.RawMessage, error)
 }
 
+type credentialStamp struct {
+	path, account, email string
+	size                 int64
+	modTime              time.Time
+}
+
 type accountState struct {
-	Index       string         `json:"auth_index"`
-	Provider    string         `json:"provider"`
-	Stamp       string         `json:"-"`
-	Snapshot    *quotaSnapshot `json:"quota,omitempty"`
-	LastError   string         `json:"last_error,omitempty"`
-	NextRefresh time.Time      `json:"next_refresh"`
-	Failures    int            `json:"consecutive_failures"`
+	Index       string          `json:"auth_index"`
+	Provider    string          `json:"provider"`
+	Stamp       credentialStamp `json:"-"`
+	Snapshot    *quotaSnapshot  `json:"quota,omitempty"`
+	LastError   string          `json:"last_error,omitempty"`
+	NextRefresh time.Time       `json:"next_refresh"`
+	Failures    int             `json:"consecutive_failures"`
 }
 
 type decision struct {
@@ -44,9 +51,10 @@ type engine struct {
 	mu      sync.RWMutex
 	states  map[string]accountState
 	listErr string
+	statsMu sync.Mutex
 	last    decision
-	picks   atomic.Uint64
-	routed  atomic.Uint64
+	picks   uint64
+	routed  uint64
 	failed  atomic.Bool
 	refresh sync.Mutex
 }
@@ -56,17 +64,34 @@ func newEngine(host authHost, fetcher quotaFetcher, cfg config) *engine {
 }
 
 func (e *engine) run(ctx context.Context) {
-	e.refreshQuota(ctx)
-	ticker := time.NewTicker(reconcileInterval)
-	defer ticker.Stop()
-	for {
+	// CLIProxyAPI can register plugins before it has populated the auth manager.
+	for startup := time.Second; ctx.Err() == nil; startup = min(2*startup, reconcileInterval) {
+		e.refreshQuota(ctx)
+		timer := time.NewTimer(e.nextWake(startup))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			e.refreshQuota(ctx)
+		case <-timer.C:
 		}
 	}
+}
+
+func (e *engine) nextWake(emptyDelay time.Duration) time.Duration {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.states) == 0 {
+		return emptyDelay
+	}
+	delay := reconcileInterval
+	if e.listErr == "" {
+		now := e.now()
+		for _, s := range e.states {
+			delay = min(delay, s.NextRefresh.Sub(now))
+		}
+	}
+	// Coalesce deadlines that are only milliseconds apart.
+	return max(time.Second, delay)
 }
 
 func (e *engine) refreshQuota(ctx context.Context) {
@@ -82,9 +107,48 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		e.mu.Unlock()
 		return
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
-	eligible := make(map[string]bool)
+	due := e.reconcile(entries)
+	if len(due) == 0 {
+		return
+	}
+	// Keep native host callbacks serial. Only the bounded HTTP reads overlap.
+	slots := make(chan struct{}, maxParallelRefresh)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for id, state := range due {
+		select {
+		case <-ctx.Done():
+			return
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		cred, err := e.readCredential(state.Index, state.Provider)
+		if state.Snapshot != nil && (err != nil || state.Snapshot.Identity != cred.identity()) {
+			state.Snapshot = nil
+			e.store(id, state)
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			var snap quotaSnapshot
+			if err == nil {
+				snap, err = e.fetch(ctx, cred)
+			}
+			if ctx.Err() == nil {
+				state.record(snap, err, e.now(), e.cfg.PollInterval)
+				e.store(id, state)
+			}
+		})
+	}
+}
+
+func (e *engine) reconcile(entries []pluginapi.HostAuthFileEntry) map[string]accountState {
+	now := e.now()
+	states := make(map[string]accountState, len(entries))
+	due := make(map[string]accountState)
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.listErr = ""
 	for _, entry := range entries {
 		provider := entry.Provider
@@ -92,83 +156,76 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			provider = entry.Type
 		}
 		provider = strings.ToLower(strings.TrimSpace(provider))
-		if (provider != "claude" && provider != "codex") || entry.Disabled || entry.Status == "disabled" || entry.RuntimeOnly || entry.ID == "" || entry.AuthIndex == "" || entry.BaseURL != "" {
+		if (provider != "claude" && provider != "codex") || entry.Disabled || strings.EqualFold(entry.Status, "disabled") || entry.RuntimeOnly || entry.ID == "" || entry.AuthIndex == "" || entry.BaseURL != "" {
 			continue
 		}
-		eligible[entry.ID] = true
 		state := e.states[entry.ID]
-		stamp := fmt.Sprintf("%q:%q:%q:%d:%d", entry.Path, entry.Account, entry.Email, entry.Size, entry.ModTime.UnixNano())
+		stamp := credentialStamp{entry.Path, entry.Account, entry.Email, entry.Size, entry.ModTime}
 		if state.Index != entry.AuthIndex || state.Provider != provider || state.Stamp != stamp {
 			state = accountState{Index: entry.AuthIndex, Provider: provider, Stamp: stamp}
 		}
-		e.states[entry.ID] = state
-	}
-	for id := range e.states {
-		if !eligible[id] {
-			delete(e.states, id)
+		states[entry.ID] = state
+		if !now.Before(state.NextRefresh) {
+			due[entry.ID] = state
 		}
 	}
-	e.mu.Unlock()
-	for _, entry := range entries {
-		if ctx.Err() != nil {
-			return
-		}
-		if !eligible[entry.ID] {
-			continue
-		}
-		provider := entry.Provider
-		if provider == "" {
-			provider = entry.Type
-		}
-		provider = strings.ToLower(strings.TrimSpace(provider))
-		e.mu.RLock()
-		state := e.states[entry.ID]
-		e.mu.RUnlock()
-		if e.now().Before(state.NextRefresh) {
-			continue
-		}
-		snap, err := e.readQuota(ctx, entry.AuthIndex, provider)
-		if ctx.Err() != nil {
-			return
-		}
-		now := e.now()
-		if err != nil {
-			state.Failures++
-			state.LastError = "quota_refresh_failed"
-			var qerr *quotaError
-			delay := time.Minute * time.Duration(1<<min(state.Failures-1, 4))
-			if errors.As(err, &qerr) {
-				state.LastError = qerr.code
-				delay = max(delay, qerr.retryAfter)
-				if qerr.code == "quota_http_401" || qerr.code == "quota_http_403" {
-					state.Snapshot = nil
-				}
-			}
-			state.NextRefresh = now.Add(delay)
-		} else {
-			state.Snapshot = &snap
-			state.LastError = ""
-			state.Failures = 0
-			state.NextRefresh = nextRefresh(snap, now, e.cfg.PollInterval)
-		}
-		e.mu.Lock()
-		e.states[entry.ID] = state
-		e.mu.Unlock()
-	}
+	e.states = states
+	return due
 }
 
-func (e *engine) readQuota(ctx context.Context, index, provider string) (quotaSnapshot, error) {
+func (e *engine) store(id string, state accountState) {
+	e.mu.Lock()
+	e.states[id] = state
+	e.mu.Unlock()
+}
+
+func (state *accountState) record(snap quotaSnapshot, err error, now time.Time, interval time.Duration) {
+	if err == nil {
+		state.Snapshot = &snap
+		state.LastError = ""
+		state.Failures = 0
+		state.NextRefresh = nextRefresh(snap, now, interval)
+		return
+	}
+	state.Failures++
+	state.LastError = "quota_refresh_failed"
+	var qerr *quotaError
+	delay := time.Minute * time.Duration(1<<min(state.Failures-1, 4))
+	if errors.As(err, &qerr) {
+		state.LastError = qerr.code
+		delay = max(delay, qerr.retryAfter)
+		if qerr.code == "quota_http_401" || qerr.code == "quota_http_403" {
+			state.Snapshot = nil
+		}
+	}
+	state.NextRefresh = now.Add(delay)
+}
+
+func (e *engine) readCredential(index, provider string) (credential, error) {
 	raw, err := e.host.Get(index)
 	if err != nil {
-		return quotaSnapshot{}, errors.New("credential_read_failed")
+		return credential{}, &quotaError{code: "credential_read_failed"}
 	}
 	var cred credential
 	if err := json.Unmarshal(raw, &cred); err != nil {
-		return quotaSnapshot{}, errors.New("credential_decode_failed")
+		return credential{}, &quotaError{code: "credential_decode_failed"}
 	}
-	if strings.TrimSpace(cred.Type) == "" {
-		cred.Type = provider
+	if kind := strings.TrimSpace(cred.Type); kind != "" && !strings.EqualFold(kind, provider) {
+		return credential{}, &quotaError{code: "credential_provider_mismatch"}
 	}
+	cred.Type = provider
+	if err := cred.validate(); err != nil {
+		return credential{}, err
+	}
+	return cred, nil
+}
+
+func (e *engine) fetch(ctx context.Context, cred credential) (snap quotaSnapshot, err error) {
+	defer func() {
+		if recover() != nil {
+			err = &quotaError{code: "quota_fetch_panic"}
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.RequestTimeout)
 	defer cancel()
 	return e.fetcher.Fetch(ctx, cred)
@@ -176,46 +233,43 @@ func (e *engine) readQuota(ctx context.Context, index, provider string) (quotaSn
 
 func nextRefresh(s quotaSnapshot, now time.Time, interval time.Duration) time.Time {
 	next := now.Add(interval)
-	for _, w := range []*quotaWindow{&s.Weekly, s.FiveHour, s.Sonnet, s.Opus} {
-		if w != nil && w.ResetsAt != nil && w.ResetsAt.Add(5*time.Second).Before(next) {
-			next = w.ResetsAt.Add(5 * time.Second)
+	for _, w := range []*quotaWindow{&s.Weekly, s.OtherLong, s.FiveHour, s.Sonnet, s.Opus} {
+		if w != nil && w.ResetsAt != nil {
+			at := w.ResetsAt.Add(5 * time.Second)
+			if !at.After(now) {
+				at = now.Add(reconcileInterval)
+			}
+			if at.Before(next) {
+				next = at
+			}
 		}
 	}
-	return maxTime(next, now.Add(reconcileInterval))
-}
-
-func maxTime(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
+	return next
 }
 
 func providerOnly(req pluginapi.SchedulerPickRequest, provider string) bool {
-	if req.Provider != provider && !(req.Provider == "" && len(req.Providers) == 1 && req.Providers[0] == provider) {
-		return false
-	}
 	for _, p := range req.Providers {
-		if p != provider {
+		if !strings.EqualFold(strings.TrimSpace(p), provider) {
 			return false
 		}
 	}
 	for _, c := range req.Candidates {
-		if c.Provider != provider {
+		if !strings.EqualFold(strings.TrimSpace(c.Provider), provider) {
 			return false
 		}
 	}
 	return true
 }
 
-func candidateIdentity(c pluginapi.SchedulerAuthCandidate) string {
+func candidateIdentity(c pluginapi.SchedulerAuthCandidate) accountIdentity {
 	account, _ := c.Metadata["account_uuid"].(string)
+	id, _ := c.Metadata["account_id"].(string)
 	org, _ := c.Metadata["organization_uuid"].(string)
 	token, _ := c.Metadata["access_token"].(string)
-	if account == "" && token == "" {
-		return ""
+	if account == "" && id == "" && token == "" {
+		return accountIdentity{}
 	}
-	return (credential{Type: c.Provider, AccountUUID: account, Organization: org, AccessToken: token}).identity()
+	return (credential{AccountID: id, AccountUUID: account, Organization: org, AccessToken: token}).identity()
 }
 
 func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, maxAge time.Duration) decision {
@@ -236,20 +290,19 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 		if disabled, _ := c.Metadata["disabled"].(bool); disabled {
 			continue
 		}
-		s := states[c.ID].Snapshot
-		identity := candidateIdentity(*c)
-		// CPA 7.3.15 omits candidate metadata; roster changes invalidate cached credentials instead.
-		stateProvider := states[c.ID].Provider
-		if stateProvider == "" {
-			stateProvider = provider
+		state := states[c.ID]
+		s := state.Snapshot
+		if state.Provider != "" && state.Provider != provider || s == nil || s.Identity == (accountIdentity{}) || s.Weekly.ResetsAt == nil {
+			continue
 		}
-		if stateProvider != provider || s == nil || s.Identity == "" || identity != "" && s.Identity != identity || s.availability(req.Model, now, maxAge) != "ready" || s.Weekly.ResetsAt == nil {
+		// Hosts can omit metadata; roster changes invalidate the snapshot in that case.
+		if identity := candidateIdentity(*c); identity != (accountIdentity{}) && s.Identity != identity {
+			continue
+		}
+		if s.availability(req.Model, now, maxAge) != "ready" {
 			continue
 		}
 		r := *s.Weekly.ResetsAt
-		if !r.After(now) {
-			continue
-		}
 		if best == nil || c.Priority > best.Priority || c.Priority == best.Priority && (r.Before(reset) || r.Equal(reset) && c.ID < best.ID) {
 			best, reset = c, r
 		}
@@ -266,15 +319,16 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 	}
 	e.mu.RLock()
 	d := choose(req, e.states, e.now(), e.cfg.MaxAge)
+	handled := e.cfg.Mode == "active" && d.AuthID != ""
 	e.mu.RUnlock()
-	e.mu.Lock()
+	e.statsMu.Lock()
+	defer e.statsMu.Unlock()
 	e.last = d
-	e.mu.Unlock()
-	e.picks.Add(1)
-	if e.cfg.Mode != "active" || d.AuthID == "" {
+	e.picks++
+	if !handled {
 		return pluginapi.SchedulerPickResponse{}
 	}
-	e.routed.Add(1)
+	e.routed++
 	return pluginapi.SchedulerPickResponse{AuthID: d.AuthID, Handled: true}
 }
 
@@ -285,6 +339,8 @@ func (e *engine) status() any {
 	for id, state := range e.states {
 		accounts[id] = state
 	}
+	e.statsMu.Lock()
+	defer e.statsMu.Unlock()
 	return struct {
 		Version      string                  `json:"version"`
 		Policy       string                  `json:"selection_policy"`
@@ -297,5 +353,5 @@ func (e *engine) status() any {
 		Picks        uint64                  `json:"picks"`
 		Routed       uint64                  `json:"routed"`
 		WorkerFailed bool                    `json:"worker_failed"`
-	}{pluginVersion, "weekly_reset_first", e.cfg.Mode, e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
+	}{pluginVersion, "weekly_reset_first", e.cfg.Mode, e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks, e.routed, e.failed.Load()}
 }

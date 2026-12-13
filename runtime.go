@@ -79,7 +79,10 @@ func (p *pluginRuntime) handle(method string, raw []byte) []byte {
 		if e := p.active.Load(); e != nil {
 			status = e.status()
 		}
-		body, _ := json.Marshal(status)
+		body, err := json.Marshal(status)
+		if err != nil {
+			return failure("status_encode_failed")
+		}
 		return success(pluginapi.ManagementResponse{StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}}, Body: body})
 	default:
 		return failure("unsupported_method")
@@ -89,6 +92,17 @@ func (p *pluginRuntime) handle(method string, raw []byte) []byte {
 func (p *pluginRuntime) configure(cfg config) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if e := p.active.Load(); e != nil && !e.failed.Load() {
+		// Activating a preview must not lose its quota data or bypass Retry-After.
+		current := e.cfg
+		current.Mode = cfg.Mode
+		if current == cfg {
+			e.mu.Lock()
+			e.cfg.Mode = cfg.Mode
+			e.mu.Unlock()
+			return
+		}
+	}
 	p.stopLocked()
 	p.fetcher = newHTTPFetcher()
 	e := newEngine(p.host, p.fetcher, cfg)
@@ -134,7 +148,7 @@ func registration() any {
 		Capabilities  map[string]bool    `json:"capabilities"`
 	}{
 		pluginabi.SchemaVersion,
-		pluginapi.Metadata{Name: pluginID, Version: pluginVersion, Author: "Shreyash (webdevcaptain)", GitHubRepository: "https://github.com/webdevcaptain/quota-reset-router", ConfigFields: []pluginapi.ConfigField{
+		pluginapi.Metadata{Name: pluginID, Version: pluginVersion, Author: "Shreyash (webdevcaptain), j-gaertig", GitHubRepository: "https://github.com/j-gaertig/quota-reset-router", ConfigFields: []pluginapi.ConfigField{
 			{Name: "mode", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"shadow", "active"}, Description: "Shadow records decisions without changing routing. Active selects the earliest weekly reset."},
 			{Name: "poll_interval", Type: pluginapi.ConfigFieldTypeString, Description: "Quota refresh interval, 1m to 1h. Default 5m."},
 			{Name: "max_age", Type: pluginapi.ConfigFieldTypeString, Description: "Maximum quota cache age. Default 10m."},

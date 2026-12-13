@@ -7,8 +7,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const pluginID = "quota-reset-router"
-const pluginVersion = "0.2.1"
+const pluginID = "quota-reset-router-jg"
+const pluginVersion = "0.3.0"
 
 type config struct {
 	Mode           string        `yaml:"mode" json:"mode"`

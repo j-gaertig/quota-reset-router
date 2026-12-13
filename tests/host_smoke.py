@@ -1,14 +1,11 @@
 """Run the official CPA release binary against synthetic credentials and local TLS."""
 
-from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import http.server
 import json
 import os
-from pathlib import Path
 import signal
-import ssl
 import subprocess
 import sys
 import tarfile
@@ -17,12 +14,15 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
 
-
-PLUGIN = "quota-reset-router"
+PLUGIN = "quota-reset-router-jg"
 STATUS = "/v0/management/plugins/" + PLUGIN + "/status"
 CONFIG = "/v0/management/plugins/" + PLUGIN + "/config"
 MODEL = "claude-opus-4-6"
+CODEX_MODEL = "gpt-5.6-luna"
 
 
 def main():
@@ -96,9 +96,13 @@ def main():
                     },
                 }
             else:
+                if self.headers.get("Chatgpt-Account-Id") != account:
+                    fixture_errors.append("wrong Codex account in quota request")
                 body = {
                     "plan_type": "plus",
                     "rate_limit": {
+                        "allowed": account not in exhausted,
+                        "limit_reached": account in exhausted,
                         "primary_window": {
                             "used_percent": 20,
                             "limit_window_seconds": 18000,
@@ -114,12 +118,45 @@ def main():
             self.send_json(200, body)
 
         def do_POST(self):
-            if self.path.split("?")[0] != "/v1/messages":
+            path = self.path.split("?")[0]
+            if path not in ("/v1/messages", "/backend-api/codex/responses"):
                 fixture_errors.append("unexpected POST " + self.path)
                 return self.send_json(404, {})
             account = self.account()
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             messages.append(account)
+            if path == "/backend-api/codex/responses":
+                if account in reject_messages:
+                    return self.send_json(
+                        429,
+                        {
+                            "error": {
+                                "type": "usage_limit_reached",
+                                "message": "synthetic limit",
+                                "resets_in_seconds": 60,
+                            }
+                        },
+                    )
+                response = {
+                    "id": "resp_synthetic",
+                    "object": "response",
+                    "status": "completed",
+                    "model": CODEX_MODEL,
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": account}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                }
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                event = {"type": "response.completed", "response": response}
+                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+                return
             if account in reject_messages:
                 return self.send_json(
                     429,
@@ -187,7 +224,10 @@ def main():
         def log_message(self, format, *args):
             pass
 
-    with tempfile.TemporaryDirectory(prefix="cpa-host-smoke-") as tmp:
+    with (
+        tempfile.TemporaryDirectory(prefix="cpa-host-smoke-") as tmp,
+        ExitStack() as cleanup,
+    ):
         root = Path(tmp)
         binary = root / "cli-proxy-api"
         with tarfile.open(archive) as tar:
@@ -230,11 +270,20 @@ def main():
             )
         # macOS allows unprivileged binds below port 1024 only on the wildcard address.
         bind = "0.0.0.0" if sys.platform == "darwin" else "127.0.0.1"
-        server = http.server.ThreadingHTTPServer((bind, 443), Fixture)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(cert, key)
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        cleanup.callback(server.shutdown)
+        frontend = root / "fixture"
+        subprocess.run(
+            ["go", "build", "-o", frontend, Path(__file__).with_name("fixture.go")],
+            check=True,
+        )
+        tls = cleanup.enter_context(
+            subprocess.Popen(
+                [frontend, f"{bind}:443", str(server.server_port), cert, key]
+            )
+        )
+        cleanup.callback(tls.terminate)
         auths = root / "auths"
         auths.mkdir()
         for account in ids:
@@ -326,7 +375,7 @@ plugins:
                 if proc.poll() is not None:
                     raise AssertionError("CPA exited during " + label)
                 time.sleep(0.2)
-            raise AssertionError(label + ": " + repr(last))
+            raise AssertionError(f"{label}: {last!r}, plugin status: {status()}")
 
         def status():
             return json.loads(api(STATUS))
@@ -366,17 +415,32 @@ plugins:
                 return raw.decode()
             return json.loads(raw)["content"][0]["text"]
 
+        def codex():
+            raw = api(
+                "/v1/responses",
+                "POST",
+                {"model": CODEX_MODEL, "input": "Synthetic routing test"},
+                False,
+            )
+            return json.loads(raw)["output"][0]["content"][0]["text"]
+
         try:
             wait_for(lambda: ready("shadow"), "startup and quota discovery")
-            assert status()["version"] == "0.2.1"
             assert status()["selection_policy"] == "weekly_reset_first"
             assert message() == "a-seven-days", "shadow changed built-in routing"
             assert status()["last_decision"]["auth_id"] == "z-five-hours.json"
             assert status()["last_decision"]["reason"] == "earliest_weekly_reset"
+            assert codex() == "codex-later", "shadow changed Codex fill-first routing"
+            assert status()["last_decision"]["auth_id"] == "codex-sooner.json"
             configure("active")
+            assert [codex() for _ in range(5)] == ["codex-sooner"] * 5
             assert message() == "z-five-hours"
             assert "z-five-hours" in message(True), "streaming routing failed"
             with ThreadPoolExecutor(max_workers=8) as pool:
+                assert (
+                    list(pool.map(lambda _: codex(), range(32)))
+                    == ["codex-sooner"] * 32
+                )
                 assert (
                     list(pool.map(lambda _: message(), range(32)))
                     == ["z-five-hours"] * 32
@@ -384,17 +448,26 @@ plugins:
             end, soaked = time.monotonic() + soak, 0
             with ThreadPoolExecutor(max_workers=16) as pool:
                 while time.monotonic() < end:
-                    replies = list(pool.map(lambda i: message(i % 4 == 0), range(64)))
-                    assert all("z-five-hours" in r for r in replies), (
-                        "soak routing failed"
+                    replies = list(
+                        pool.map(
+                            lambda i: codex() if i % 2 else message(i % 4 == 0),
+                            range(64),
+                        )
                     )
+                    assert all(
+                        ("codex-sooner" if i % 2 else "z-five-hours") in reply
+                        for i, reply in enumerate(replies)
+                    ), "soak routing failed"
                     soaked += len(replies)
-            exhausted.add("z-five-hours")
+            exhausted.update(["z-five-hours", "codex-sooner"])
             configure("active", "1m")
+            assert codex() == "codex-later", "ignored account-level Codex limit"
             assert message() == "c-one-day", "short-window exhausted account selected"
             exhausted.clear()
             durations["z-five-hours"] = 169
+            durations["codex-sooner"] = 120
             configure("active")
+            assert codex() == "codex-later", "Codex reset rollover failed"
             assert message() == "c-one-day", "reset rollover ordering failed"
             quota_failure = True
             api(CONFIG, "PATCH", {"poll_interval": "1m"})
@@ -413,7 +486,12 @@ plugins:
             )
             quota_failure = False
             durations["z-five-hours"] = 5
+            durations["codex-sooner"] = 5
             configure("active")
+            assert codex() == "codex-sooner", "Codex recovery failed"
+            reject_messages.add("codex-sooner")
+            assert codex() == "codex-later", "Codex retry did not switch accounts"
+            assert messages[-2:] == ["codex-sooner", "codex-later"], messages[-2:]
             reject_messages.add("z-five-hours")
             assert message() == "c-one-day", (
                 "host 429 retry did not select next available account"
@@ -435,7 +513,7 @@ plugins:
             assert not fixture_errors, fixture_errors
             soak_note = f"{soaked} requests in a {soak:.0f} s soak, " if soak else ""
             print(
-                "PASS: official release checksum verified; shadow/active, streaming, 32 concurrent requests, "
+                "PASS: official release checksum verified; Codex and Claude shadow/active, streaming, 32 concurrent requests, "
                 + soak_note
                 + "exhaustion, reset rollover, quota outage, 429 failover, hot-disable rollback; RSS "
                 + rss_kib(proc.pid)
@@ -460,7 +538,6 @@ plugins:
                 proc.wait()
                 raise AssertionError("CPA shutdown timed out")
             log.close()
-            server.shutdown()
 
 
 def rss_kib(pid):

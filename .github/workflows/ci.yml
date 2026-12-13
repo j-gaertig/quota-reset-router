@@ -32,6 +32,8 @@ jobs:
         with:
           persist-credentials: false
       - run: make linux-test build zip native-test host-test load-test
+      - if: matrix.target == 'linux_amd64'
+        run: make host-test CPA_VERSION=7.3.15
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: plugin-${{ matrix.target }}
@@ -58,7 +60,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.8
+          go-version: 1.26.12
           cache: false
       - run: make test build zip load-test
       # macOS stand-in for the Linux test container: pin the quota hosts to the local fixture and trust its certificate.
@@ -133,7 +135,7 @@ jobs:
         with:
           name: cpa-windows_amd64
           path: dist/cpa
-      - run: python tests/load_smoke.py dist/cpa/CLIProxyAPI_*_windows_amd64.zip dist/cpa/checksums.txt dist/release/quota-reset-router_*_windows_amd64.zip
+      - run: python tests/load_smoke.py dist/cpa/*/CLIProxyAPI_*_windows_amd64.zip dist/cpa/*/checksums.txt dist/release/quota-reset-router-jg_*_windows_amd64.zip
 
   # Publishing stays manual: this job only creates a draft release.
   release:

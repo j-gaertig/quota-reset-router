@@ -70,8 +70,12 @@ func TestRuntimeRegistrationReconfigureShutdown(t *testing.T) {
 	if env := decodeEnvelope(t, p.handle(pluginabi.MethodPluginReconfigure, request), nil); !env.OK {
 		t.Fatalf("reconfigure: %s", env.Error)
 	}
-	if p.active.Load().cfg.Mode != "active" || p.active.Load() == old {
-		t.Fatal("reconfigure did not replace worker")
+	if p.active.Load().cfg.Mode != "active" || p.active.Load() != old {
+		t.Fatal("mode change should retain the running worker")
+	}
+	request, _ = json.Marshal(map[string][]byte{"config_yaml": []byte("mode: active\npoll_interval: 1m")})
+	if env := decodeEnvelope(t, p.handle(pluginabi.MethodPluginReconfigure, request), nil); !env.OK || p.active.Load() == old {
+		t.Fatal("poll interval change did not replace the worker")
 	}
 	p.handle(pluginabi.MethodPluginQuiesce, nil)
 	if p.active.Load() != nil {
@@ -127,6 +131,14 @@ func TestConcurrentReconfigureAndPicks(t *testing.T) {
 		}()
 	}
 	for i := 0; i < 10; i++ {
+		if i%2 == 0 {
+			cfg.Mode = "active"
+		} else {
+			cfg.Mode = "shadow"
+		}
+		if i == 5 {
+			cfg.PollInterval = time.Minute
+		}
 		p.configure(cfg)
 	}
 	wg.Wait()

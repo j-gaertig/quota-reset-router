@@ -73,6 +73,12 @@ func TestParseCodexQuotaWindows(t *testing.T) {
 
 func TestParseCodexRejectsAmbiguousOrInvalidWindows(t *testing.T) {
 	for _, raw := range []string{
+		`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800},"secondary_window":{"used_percent":0,"limit_window_seconds":2592000,"reset_after_seconds":3600}}}`,
+		`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":3600},"secondary_window":{"used_percent":0,"limit_window_seconds":2592000}}}`,
+		`{"rate_limit":{"primary_window":"unexpected","secondary_window":{"used_percent":10,"reset_after_seconds":3600}}}`,
+		`{"rate_limit":{"secondary_window":{"used_percent":10,"reset_at":1790683200000}}}`,
+		`{"rate_limit":{"secondary_window":{"used_percent":10,"reset_after_seconds":1e18}}}`,
+		`{"rate_limit":{"secondary_window":{"used_percent":10,"limit_window_seconds":"18000","reset_after_seconds":3600}}}`,
 		`{"rate_limit":{}}`,
 		`{"rate_limit":{"primary_window":{"used_percent":101,"limit_window_seconds":18000,"reset_at":1}}}`,
 		`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":123,"reset_at":1}}}`,
@@ -84,6 +90,60 @@ func TestParseCodexRejectsAmbiguousOrInvalidWindows(t *testing.T) {
 			t.Fatalf("accepted invalid Codex payload: %s", raw)
 		}
 	}
+}
+
+func TestCodexLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+	}{
+		{"account denied", `{"rate_limit":{"allowed":false,"secondary_window":{"used_percent":20,"reset_after_seconds":3600}}}`, "exhausted"},
+		{"account limited without countdown", `{"rate_limit":{"limit_reached":true}}`, "exhausted"},
+		{"window full without countdown", `{"rate_limit":{"primary_window":{"used_percent":100},"secondary_window":{"used_percent":5,"reset_after_seconds":3600}}}`, "exhausted"},
+		{"camel case", `{"rateLimit":{"limitReached":true,"secondaryWindow":{"usedPercent":20,"resetAfterSeconds":3600}}}`, "exhausted"},
+		{"window denied", `{"rate_limit":{"primary_window":{"allowed":false,"used_percent":1,"reset_after_seconds":60},"secondary_window":{"used_percent":2,"reset_after_seconds":3600}}}`, "exhausted"},
+		{"weekly full", `{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_after_seconds":7200},"secondary_window":{"used_percent":1,"limit_window_seconds":2592000,"reset_after_seconds":3600}}}`, "exhausted"},
+		{"monthly full", `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":3600},"secondary_window":{"used_percent":100,"limit_window_seconds":2592000,"reset_after_seconds":7200}}}`, "exhausted"},
+		{"both usable", `{"rateLimit":{"primaryWindow":{"usedPercent":10,"limitWindowSeconds":604800,"resetAfterSeconds":7200},"secondaryWindow":{"usedPercent":20,"limitWindowSeconds":2592000,"resetAfterSeconds":3600}}}`, "ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := parseCodexQuota([]byte(tc.raw), testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.ReadAt = testNow
+			if got := s.availability("gpt-5.6-luna", testNow, time.Minute); got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+			if tc.want == "ready" && !s.Weekly.ResetsAt.Equal(testNow.Add(time.Hour)) {
+				t.Fatal("did not rank by earliest long reset")
+			}
+		})
+	}
+}
+
+func TestCodexRelativeResetTie(t *testing.T) {
+	raw := []byte(`{"rate_limit":{"secondary_window":{"used_percent":1,"reset_after_seconds":3600}}}`)
+	a, err := parseCodexQuota(raw, testNow.Add(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := parseCodexQuota(raw, testNow.Add(350*time.Millisecond))
+	if err != nil || !a.Weekly.ResetsAt.Equal(*b.Weekly.ResetsAt) {
+		t.Fatal("response timing changed the relative reset order")
+	}
+}
+
+func FuzzParseCodexQuota(f *testing.F) {
+	f.Add([]byte(`{"rate_limit":{"secondary_window":{"used_percent":10,"reset_after_seconds":3600}}}`))
+	f.Add([]byte(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800},"secondary_window":{"used_percent":0}}}`))
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		s, err := parseCodexQuota(raw, testNow)
+		if err == nil {
+			if _, err := json.Marshal(s); err != nil {
+				t.Fatalf("unusable management status: %v", err)
+			}
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -113,7 +173,7 @@ func TestHTTPQuotaRequestAndIdentity(t *testing.T) {
 		t.Fatal("missing identity or freshness")
 	}
 	encoded, _ := json.Marshal(snap)
-	if strings.Contains(string(encoded), "SECRET_TOKEN") || strings.Contains(string(encoded), snap.Identity) {
+	if strings.Contains(string(encoded), "SECRET_TOKEN") || strings.Contains(string(encoded), "Identity") {
 		t.Fatal("identity leaked")
 	}
 }

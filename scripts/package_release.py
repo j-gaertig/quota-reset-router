@@ -2,8 +2,8 @@
 
 Usage:
   package_release.py zip <version> <target>
-      Package dist/<target>/quota-reset-router.<ext> as
-      dist/release/quota-reset-router_<version>_<target>.zip
+      Package dist/<target>/<plugin-id>.<ext> as
+      dist/release/<plugin-id>_<version>_<target>.zip
   package_release.py checksums <version>
       Write dist/release/checksums.txt; requires the zips for every target
 
@@ -12,12 +12,14 @@ produces identical archives.
 """
 
 import hashlib
+import json
 import re
 import sys
 import zipfile
 from pathlib import Path
 
-PLUGIN_ID = "quota-reset-router"
+PLUGIN = json.loads(Path("registry.json").read_text(encoding="utf-8"))["plugins"][0]
+PLUGIN_ID = PLUGIN["id"]
 EXTENSIONS = {
     "linux_amd64": "so",
     "linux_arm64": "so",
@@ -30,6 +32,8 @@ FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
 
 def check_version(version):
+    if version != PLUGIN["version"]:
+        sys.exit(f"registry.json version must match plugin version {version}")
     if not re.fullmatch(r"\d+(\.\d+)+", version):
         sys.exit(
             f"invalid version {version!r}; expected dotted numbers without a leading v"

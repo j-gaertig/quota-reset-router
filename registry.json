@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "quota-reset-router-jg",
+      "name": "Quota Reset Router (j-gaertig)",
+      "description": "Routes Codex and Claude requests to the eligible account whose weekly or monthly quota resets first.",
+      "author": "j-gaertig",
+      "version": "0.3.0",
+      "repository": "https://github.com/j-gaertig/quota-reset-router",
+      "homepage": "https://github.com/j-gaertig/quota-reset-router#readme",
+      "license": "MIT",
+      "tags": ["Scheduler", "Quota", "Codex", "Claude"],
+      "install": {"type": "github-release"},
+      "locales": {
+        "de": {
+          "description": "Leitet Codex- und Claude-Anfragen an das verfügbare Konto, dessen Wochen- oder Monatskontingent zuerst zurückgesetzt wird."
+        }
+      }
+    }
+  ]
+}

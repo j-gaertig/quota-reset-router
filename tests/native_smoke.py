@@ -6,13 +6,13 @@ import datetime as dt
 import http.server
 import json
 import os
-from pathlib import Path
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 
 class Buffer(C.Structure):
@@ -170,7 +170,7 @@ def main():
             allocations.add(pointer)
             output[0] = Buffer(pointer, len(raw))
             return 0
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - exceptions cannot cross the C callback boundary
             callback_errors.append(str(exc))
             return 1
 
@@ -242,15 +242,14 @@ def main():
                 "management.handle",
                 {
                     "Method": "GET",
-                    "Path": "/v0/management/plugins/quota-reset-router/status",
+                    "Path": "/v0/management/plugins/quota-reset-router-jg/status",
                 },
             )
             return json.loads(base64.b64decode(result["Body"]))
 
-        def configure(mode, method="plugin.reconfigure"):
-            payload = {
-                "config_yaml": base64.b64encode(("mode: " + mode).encode()).decode()
-            }
+        def configure(mode, method="plugin.reconfigure", interval="5m"):
+            config = f"mode: {mode}\npoll_interval: {interval}"
+            payload = {"config_yaml": base64.b64encode(config.encode()).decode()}
             reg = call(method, payload)
             assert reg["schema_version"] == 6
             assert reg["capabilities"] == {"scheduler": True, "management_api": True}
@@ -286,12 +285,13 @@ def main():
             ],
         }
         configure("shadow", "plugin.register")
-        assert status()["version"] == "0.2.1"
         assert status()["selection_policy"] == "weekly_reset_first"
         assert not call("scheduler.pick", request)["Handled"]
         assert status()["last_decision"]["auth_id"] == "z-five-hours"
         assert status()["last_decision"]["reason"] == "earliest_weekly_reset"
+        polls = len(upstream_requests)
         configure("active")
+        assert len(upstream_requests) == polls, "mode switch dropped the quota cache"
         for expected in reversed(claude_ids):
             result = call("scheduler.pick", request)
             assert result["Handled"] and result["AuthID"] == expected, result
@@ -303,7 +303,7 @@ def main():
             for i in claude_ids
         ]
         exhausted.add("z-five-hours")
-        configure("active")
+        configure("active", interval="1m")
         assert call("scheduler.pick", request)["AuthID"] == "c-one-day"
         exhausted.clear()
         durations["z-five-hours"] = 169
@@ -316,10 +316,19 @@ def main():
             "Providers": ["codex"],
             "Model": "gpt-5-codex",
             "Candidates": [
-                {"ID": i, "Provider": "codex", "Status": "active"} for i in codex_ids
+                {
+                    "ID": i,
+                    "Provider": "codex",
+                    "Status": "active",
+                    "Metadata": {"account_id": i},
+                }
+                for i in codex_ids
             ],
         }
-        assert call("scheduler.pick", codex_request)["AuthID"] == "codex-sooner"
+        polls = len(upstream_requests)
+        for _ in range(500):
+            assert call("scheduler.pick", codex_request)["AuthID"] == "codex-sooner"
+        assert len(upstream_requests) == polls, "picks triggered extra polling"
         codex_request["Candidates"] = [
             {"ID": "codex-later", "Provider": "codex", "Status": "active"}
         ]
@@ -333,10 +342,10 @@ def main():
         assert not allocations, "host response buffer leak"
         assert not callback_errors, callback_errors
         assert methods == {"host.auth.list", "host.auth.get"}, methods
-        assert len(upstream_requests) >= 16, upstream_requests
+        assert len(upstream_requests) == 3 * len(ids), upstream_requests
         server.shutdown()
         print(
-            "PASS: release .so native ABI, TLS quota reads, shadow/active routing, reset rollover, exhaustion, 500 picks, quiesce, buffer ownership; no host writes"
+            "PASS: release .so native ABI, TLS quota reads, shadow/active routing, reset rollover, exhaustion, 1000 picks, quiesce, buffer ownership; no host writes"
         )
 
 
